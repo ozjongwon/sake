@@ -1,0 +1,117 @@
+(ns moca.pack-registry-test
+  (:require [clojure.test :as t]
+            [moca.pack-registry :as pr]))
+
+;; ---- DP-4: Namespacing and collision rejection ----
+
+(t/deftest dp-4-pack-tools-are-namespaced
+  (t/testing "DP-4: pack tool names are prefixed with pack id"
+    (let [pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])]
+      (t/is (= "acme.read-file" (pr/namespaced-tool-name pack :read-file))))))
+
+(t/deftest dp-4-collision-rejected-at-load
+  (t/testing "DP-4: two packs registering the same tool name is rejected"
+    (let [registry (pr/make-registry)
+          pack-a (pr/make-pack :id "pack-a" :version "1.0.0"
+                               :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+          pack-a-dup (pr/make-pack :id "pack-a" :version "1.0.0"
+                                   :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])]
+      (pr/load! registry pack-a)
+      (t/is (thrown? clojure.lang.ExceptionInfo
+                     (pr/load! registry pack-a-dup))))))
+
+;; ---- DP-1: Only five extension points allowed ----
+
+(t/deftest dp-1-unknown-extension-point-rejected
+  (t/testing "DP-1: manifest declaring unknown extension point is rejected"
+    (let [manifest {:id "bad-pack" :version "1.0.0"
+                    :extensions [:loop-override]}] ; not one of the 5
+      (t/is (thrown? clojure.lang.ExceptionInfo
+                     (pr/validate-manifest manifest))))))
+
+(t/deftest dp-1-loop-override-rejected
+  (t/testing "DP-1: manifest declaring loop override is rejected"
+    (let [manifest {:id "bad-pack" :version "1.0.0"
+                    :extensions [:loop-override]}]
+      (t/is (thrown? clojure.lang.ExceptionInfo
+                     (pr/validate-manifest manifest))))))
+
+;; ---- DP-2: Deterministic narrow-only policy merge ----
+
+(t/deftest dp-2-deny-overrides-ask-and-allow
+  (t/testing "DP-2: Deny overrides Ask and Allow"
+    (let [merged (pr/merge-policies [{:effect :moca.decision/ALLOW}
+                                     {:effect :moca.decision/ASK}
+                                     {:effect :moca.decision/DENY}])]
+      (t/is (= :moca.decision/DENY (:effect merged))))))
+
+(t/deftest dp-2-ask-overrides-allow
+  (t/testing "DP-2: Ask overrides Allow"
+    (let [merged (pr/merge-policies [{:effect :moca.decision/ALLOW}
+                                     {:effect :moca.decision/ASK}])]
+      (t/is (= :moca.decision/ASK (:effect merged))))))
+
+(t/deftest dp-2-conflicting-allowlists-intersect
+  (t/testing "DP-2: conflicting allowlists take intersection"
+    (let [merged (pr/merge-allowlists #{:fs:read :fs:write}
+                                      #{:fs:read :net:egress})]
+      (t/is (= #{:fs:read} merged)))))
+
+(t/deftest dp-2-undeclared-risk-defaults-to-external-effect
+  (t/testing "DP-2: undeclared tool risk defaults to EXTERNAL_EFFECT"
+    (let [tool (pr/make-tool-declaration :name "mystery-tool")]
+      (t/is (= :moca.tool/EXTERNAL_EFFECT (:risk tool))))))
+
+;; ---- DP-3: Risk labels enforced ----
+
+(t/deftest dp-3-readonly-blocked-from-write
+  (t/testing "DP-3: READ_ONLY tool attempting write is blocked"
+    (let [tool (pr/make-tool-declaration :name "write-file"
+                                         :risk :moca.tool/READ_ONLY)
+          result (pr/enforce-risk tool :moca.sandbox/WRITE_CAP)]
+      (t/is (= :moca.decision/DENY (:effect result))))))
+
+(t/deftest dp-3-readonly-allowed-from-read
+  (t/testing "DP-3: READ_ONLY tool allowed read capability"
+    (let [tool (pr/make-tool-declaration :name "read-file"
+                                         :risk :moca.tool/READ_ONLY)
+          result (pr/enforce-risk tool :moca.sandbox/READ_CAP)]
+      (t/is (= :moca.decision/ALLOW (:effect result))))))
+
+;; ---- DP-6: Allowed-tools narrowing stack ----
+
+(t/deftest dp-6-push-narrows-active-tools
+  (t/testing "DP-6: pushing allowed-tools narrows the active set"
+    (let [stack (pr/make-narrowing-stack #{:fs:read :fs:write :net:egress})
+          narrowed (pr/push-frame stack #{:fs:read})]
+      (t/is (= #{:fs:read} (pr/active-tools narrowed))))))
+
+(t/deftest dp-6-pop-restores-previous-frame
+  (t/testing "DP-6: popping restores the previous frame"
+    (let [stack (pr/make-narrowing-stack #{:fs:read :fs:write})
+          pushed (pr/push-frame stack #{:fs:read})
+          popped (pr/pop-frame pushed)]
+      (t/is (= #{:fs:read :fs:write} (pr/active-tools popped))))))
+
+(t/deftest dp-6-never-widens-beyond-baseline
+  (t/testing "DP-6: narrowing never widens beyond parent baseline"
+    (let [stack (pr/make-narrowing-stack #{:fs:read})
+          pushed (pr/push-frame stack #{:fs:read :fs:write :net:egress})]
+      (t/is (= #{:fs:read} (pr/active-tools pushed))))))
+
+;; ---- Null pack ----
+
+(t/deftest dp-null-pack-is-builtin
+  (t/testing "Null pack is built into the kernel"
+    (let [null-pack (pr/null-pack)]
+      (t/is (= "null" (:id null-pack)))
+      (t/is (empty? (:tools null-pack))))))
+
+;; ---- Test pack ----
+
+(t/deftest dp-test-pack-shipped-with-kernel
+  (t/testing "Test pack is available for testing"
+    (let [test-pack (pr/test-pack)]
+      (t/is (not (nil? test-pack)))
+      (t/is (not (empty? (:tools test-pack)))))))
