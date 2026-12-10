@@ -1,0 +1,2 @@
+{:linters {:unused-private-var {:exclude [moca.types/+default-sensitivity+]}
+           :unresolved-symbol {:exclude [moca.types-test/deftest moca.types-test/testing moca.types-test/is]}}}
