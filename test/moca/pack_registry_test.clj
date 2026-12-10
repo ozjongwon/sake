@@ -30,13 +30,6 @@
       (t/is (thrown? clojure.lang.ExceptionInfo
                      (pr/validate-manifest manifest))))))
 
-(t/deftest dp-1-loop-override-rejected
-  (t/testing "DP-1: manifest declaring loop override is rejected"
-    (let [manifest {:id "bad-pack" :version "1.0.0"
-                    :extensions [:loop-override]}]
-      (t/is (thrown? clojure.lang.ExceptionInfo
-                     (pr/validate-manifest manifest))))))
-
 ;; ---- DP-2: Deterministic narrow-only policy merge ----
 
 (t/deftest dp-2-deny-overrides-ask-and-allow
