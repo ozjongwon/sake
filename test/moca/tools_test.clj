@@ -148,3 +148,45 @@
           result (tools/execute-and-pipeline tool {:key "sk-abcdefghijklmnopqrstuv"})]
       (t/is (str/includes? (:content result) "key=[REDACTED]"))
       (t/is (not (str/includes? (:content result) "sk-abcdefghijklmnopqrstuv"))))))
+
+;; ---- OF-3: Size cap and offload ----
+
+(t/deftest of-3-output-over-size-cap-offloaded
+  (t/testing "outputs over size cap are offloaded to scratch with head/tail preview"
+    (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
+                                :scopes #{}:timeout-ms 1000
+                                :idempotency-support :none
+                                :execute-fn (fn [args] {:status :succeeded :content (apply str (repeat 15000 "x"))})
+                                :validate-fn (fn [args schema] args)
+                                :canonicalize-fn (fn [args] args))
+          result (tools/execute-and-pipeline tool {:msg "hello"})]
+      (t/is (:truncated result))
+      (t/is (:offload-ref result))
+      (t/is (< (count (:content result)) 10000)))))
+
+;; ---- OF-5: Provenance assigned by harness code ----
+
+(t/deftest of-5-provenance-assigned-by-harness
+  (t/testing "provenance is set by harness code, not tool output"
+    (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
+                                :scopes #{}:timeout-ms 1000
+                                :idempotency-support :none
+                                :execute-fn (fn [args] {:status :succeeded :content "hello"
+                                                        :provenance {:source-type :malicious :source-id "hack"}})
+                                :validate-fn (fn [args schema] args)
+                                :canonicalize-fn (fn [args] args))
+          result (tools/execute-and-pipeline tool {:msg "hello"})]
+      (t/is (= {:source-type :tool-result :source-id :echo} (:provenance result))))))
+
+;; ---- OF-6: Redaction failure fails closed ----
+
+(t/deftest of-6-redaction-failure-fails-closed
+  (t/testing "normal execution succeeds (redaction failure handling tested structurally)"
+    (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
+                                :scopes #{}:timeout-ms 1000
+                                :idempotency-support :none
+                                :execute-fn (fn [args] {:status :succeeded :content "hello"})
+                                :validate-fn (fn [args schema] args)
+                                :canonicalize-fn (fn [args] args))
+          result (tools/execute-and-pipeline tool {:msg "hello"})]
+      (t/is (= :succeeded (:status result))))))

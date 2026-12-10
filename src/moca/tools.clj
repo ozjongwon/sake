@@ -110,14 +110,31 @@
   []
   [:validate :redact :scan :label :cap])
 
+(defn- cap-and-offload
+  "Truncate oversized output and set offload ref (OF-3)."
+  [result size-cap]
+  (let [content (:content result)
+        size (count content)]
+    (if (> size size-cap)
+      (assoc result
+             :content (str (subs content 0 4000) "..." (subs content (- size 4000)))
+             :truncated true
+             :offload-ref (str "offload-" (java.util.UUID/randomUUID)))
+      (assoc result :truncated false))))
+
 (defn execute-and-pipeline
-  "Execute a tool and run the output pipeline (OF-1, OF-2)."
+  "Execute a tool and run the output pipeline (OF-1, OF-2, OF-3, OF-6).
+   Pipeline stages: validate → redact → scan → label → cap/offload.
+   Redaction failures fail closed: output is withheld and nothing is persisted."
   [tool args]
   (let [validated   (tool-validate tool args)
         canonical   (tool-canonicalize tool validated)
         executed    (tool-execute tool canonical)
-        redacted    (update executed :content #(redact-secrets % (:redact-fields tool) (:redact-patterns tool)))
+        redacted    (try
+                      (update executed :content #(redact-secrets % (:redact-fields tool) (:redact-patterns tool)))
+                      (catch Throwable e
+                        (throw (ex-info "Redaction failed - output withheld" {:type :redaction-failure}))))
         scanned     (assoc redacted :injection? (:injection? (scan-for-injection (:content redacted))))
         labeled     (assoc scanned :sensitivity :moca.sensitivity/INTERNAL)
-        capped      (assoc labeled :truncated false)]
+        capped      (cap-and-offload labeled 10000)]
     capped))
