@@ -28,16 +28,17 @@
 (def trust-levels #{:TRUSTED :USER :ASSISTANT :UNTRUSTED})
 
 ;; ---- Tool risk levels (§5) ----
-(def tool-risks #{:READ_ONLY :WRITE :DESTRUCTIVE :EXTERNAL_EFFECT})
+(def tool-risks
+  {:READ_ONLY 0
+   :WRITE 1
+   :DESTRUCTIVE 2
+   :EXTERNAL_EFFECT 3})
 
 (defn risk-rank
+  "Ordinal rank for tool risk comparison. Throws on unknown risk."
   [risk]
-  (case risk
-    :READ_ONLY 0
-    :WRITE 1
-    :DESTRUCTIVE 2
-    :EXTERNAL_EFFECT 3
-    (throw (ex-info (str "Unknown tool risk: ") {:risk risk}))))
+  (or (tool-risks risk)
+      (throw (ex-info (str "Unknown tool risk: ") {:risk risk}))))
 
 ;; ---- Decision outcomes ----
 (def decision-effects #{:ALLOW :ASK :DENY})
