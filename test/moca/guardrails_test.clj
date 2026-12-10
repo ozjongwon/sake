@@ -37,15 +37,15 @@
                                  [])]
       (t/is (= :moca.decision/ALLOW (:effect decision))))))
 
+(t/deftest pm-bypass-allows-external-effect-without-hard-policy
+  (t/testing "PM-1/Bypass: external effect allowed in Bypass mode when no hard-policy"
+    (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/BYPASS {:tool "send-email" :target "ops@corp.com"}
+                                 [])]
+      (t/is (= :moca.decision/ALLOW (:effect decision))))))
+
 (t/deftest pm-deny-not-overridable
   (t/testing "PM-1: Deny for hard policy is not overridable by any mode"
     (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/BYPASS {:tool "send-email" :target "ops@corp.com"}
                                  []
                                  :hard-policy? true)]
       (t/is (= :moca.decision/DENY (:effect decision))))))
-
-(t/deftest pm-bypass-allows-external-effect-without-hard-policy
-  (t/testing "PM-1/Bypass: external effect allowed in Bypass mode when no hard-policy"
-    (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/BYPASS {:tool "send-email" :target "ops@corp.com"}
-                                 [])]
-      (t/is (= :moca.decision/ALLOW (:effect decision))))))
