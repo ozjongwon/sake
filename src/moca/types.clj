@@ -3,25 +3,26 @@
    All types are plain Clojure maps with documented keys. Every context item
    carries trust, taint, provenance, and sensitivity assigned by harness code.")
 
-
 ;; ---- Sensitivity levels (§5) ----
-(def sensitivity-levels #{:PUBLIC :INTERNAL :CONFIDENTIAL :RESTRICTED_PHI_PII})
+;; A level maps to its ordinal rank, so sensitivity comparison is a simple
+;; lookup and monotonic propagation takes the max rank. One source of truth.
+(def sensitivity-levels
+  {:PUBLIC 0
+   :INTERNAL 1
+   :CONFIDENTIAL 2
+   :RESTRICTED_PHI_PII 3})
 
 (defn sensitivity-rank
-  "Ordinal rank for monotonic sensitivity comparison."
+  "Ordinal rank for monotonic sensitivity comparison. Throws on unknown level."
   [level]
-  (case level
-    :PUBLIC 0
-    :INTERNAL 1
-    :CONFIDENTIAL 2
-    :RESTRICTED_PHI_PII 3
-    (throw (ex-info (str "Unknown sensitivity level: " level) {:level level}))))
+  (or (sensitivity-levels level)
+      (throw (ex-info (str "Unknown sensitivity level: " level) {:level level}))))
 
 (defn max-sensitivity
   "The max (highest) sensitivity of a collection of levels (§CF-2)."
   [levels]
   (when (seq levels)
-    (apply max-key sensitivity-rank levels)))
+    (apply max-key sensitivity-levels levels)))
 
 ;; ---- Trust levels ----
 (def trust-levels #{:TRUSTED :USER :ASSISTANT :UNTRUSTED})
@@ -36,7 +37,7 @@
     :WRITE 1
     :DESTRUCTIVE 2
     :EXTERNAL_EFFECT 3
-    (throw (ex-info "Unknown tool risk: " {:risk risk}))))
+    (throw (ex-info (str "Unknown tool risk: ") {:risk risk}))))
 
 ;; ---- Decision outcomes ----
 (def decision-effects #{:ALLOW :ASK :DENY})
@@ -172,4 +173,4 @@
   "Sensitivity of a derived item is the max of its inputs (§CF-2)."
   [& sensitivities]
   (when (seq sensitivities)
-    (apply max-key sensitivity-rank sensitivities)))
+    (apply max-key sensitivity-levels sensitivities)))
