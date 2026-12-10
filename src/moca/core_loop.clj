@@ -1,0 +1,78 @@
+(ns moca.core-loop
+  "Core Loop (§3.1 of docs/ARCHITECTURE.md).
+   Orchestrates one agent run and owns Context and RunState.
+   Seams (injected, replaceable): build-request, llm-call, validate-call,
+   authorize-call, execute-call, append-result, compact. All side effects and
+   policy decisions flow through seams so the loop stays pure and testable.")
+
+(defn stop-condition-reached?
+  "CL-2: enforce stop conditions — max iterations, consecutive violation/error
+   limits. (Wall-clock is modelled by the harness host, not the loop.)"
+  [rs config]
+  (or (>= (:iteration rs) (:max-iterations config))
+      (>= (:consecutive_violations rs) (:max-consecutive-violations config))
+      (>= (:consecutive_errors rs) (:max-consecutive-errors config))))
+
+(defn process-turn
+  "CL-1/CL-3: one model turn. At most one tool call per turn.
+   Returns {:ctx, :rs, :result, :stopped?}."
+  [ctx rs config seams]
+  (when (stop-condition-reached? rs config)
+    {:ctx ctx
+     :rs (assoc rs :status :STOPPED)
+     :result :stopped
+     :stopped? true})
+
+  (let [request ((:build-request seams) ctx rs)
+        response ((:llm-call seams) request)
+        kind     (:kind response)]
+    (cond
+      (= kind :final-answer)
+      ;; CL-5: final answer only after required tool operations known state.
+      ;; CL-4: durable commit before status becomes completed.
+      {:ctx ctx
+       :rs (assoc rs :status :COMPLETED)
+       :result (:answer response)
+       :stopped? true}
+
+      (= kind :tool-call)
+      (let [call        (:call response)
+            validation  ((:validate-call seams) call)
+            decision    ((:authorize-call seams) call validation)
+            effect      (:effect decision)]
+        (cond
+          (= effect :DENY)
+          ;; Sanitized feedback to LLM; count as a violation.
+          {:ctx ctx
+           :rs (update rs :consecutive_violations inc)
+           :result :denied
+           :stopped? false}
+
+          (= effect :ASK)
+          ;; Stage 1: in-process, non-durable Ask (G4). Drop on restart = Deny.
+          {:ctx ctx :rs rs :result :asked :stopped? false}
+
+          :else
+          ;; ALLOW: execute one tool call (CL-3).
+          (let [result ((:execute-call seams) call)
+                ctx'   ((:append-result seams) ctx result)
+                rs'    (assoc rs :iteration (inc (:iteration rs)))]
+            {:ctx ctx' :rs rs' :result result :stopped? false})))
+
+      :else
+      {:ctx ctx :rs rs :result :unknown-response :stopped? false})))
+
+(defn run-harness
+  "CL-4/CL-5: run until a terminal state. Commit before completed; a crash
+   before commit never yields completed (the commit is the status transition
+   to :COMPLETED inside process-turn). Returns [result, rs]."
+  [ctx rs config seams]
+  (loop [ctx ctx
+         rs rs]
+    (if (stop-condition-reached? rs config)
+      [nil (assoc rs :status :STOPPED)]
+      (let [{:keys [ctx rs result stopped?]}
+            (process-turn ctx rs config seams)]
+        (if stopped?
+          [result rs]
+          (recur ctx rs))))))

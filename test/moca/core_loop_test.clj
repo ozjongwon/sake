@@ -50,6 +50,6 @@
   (t/testing "CL-4: run status is not completed unless committed"
     (let [rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
                               :mode :Edit :status :RUNNING :iteration 0)
-          result (loop/run! [] rs config fake-seams)
+          result (loop/run-harness [] rs config fake-seams)
           status (:status (second result))]
       (t/is (or (= :STOPPED status) (= :COMPLETED status))))))
