@@ -12,7 +12,7 @@
   (t/testing "FS DurableStore can commit and recover run state"
     (let [store (ds/fs-store tmp-dir)
           run-id "run-1"
-          state {:run_id run-id :status :RUNNING :iteration 3}]
+          state {:run-id run-id :status :RUNNING :iteration 3}]
       (ds/commit! store run-id state)
       (let [recovered (ds/fetch store run-id)]
         (t/is (= :RUNNING (:status recovered)))

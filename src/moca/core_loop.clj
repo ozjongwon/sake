@@ -10,8 +10,8 @@
    limits. (Wall-clock is modelled by the harness host, not the loop.)"
   [rs config]
   (or (>= (:iteration rs) (:max-iterations config))
-      (>= (:consecutive_violations rs) (:max-consecutive-violations config))
-      (>= (:consecutive_errors rs) (:max-consecutive-errors config))))
+      (>= (:consecutive-violations rs) (:max-consecutive-violations config))
+      (>= (:consecutive-errors rs) (:max-consecutive-errors config))))
 
 (defn process-turn
   "CL-1/CL-3: one model turn. At most one tool call per turn.
@@ -44,7 +44,7 @@
           (= effect :DENY)
           ;; Sanitized feedback to LLM; count as a violation.
           {:ctx ctx
-           :rs (update rs :consecutive_violations inc)
+           :rs (update rs :consecutive-violations inc)
            :result :denied
            :stopped? false}
 

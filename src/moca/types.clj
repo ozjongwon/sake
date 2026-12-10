@@ -47,115 +47,115 @@
 
 (defn provenance
   "Build a Provenance map (§5)."
-  [& {:keys [source_type source_id principal tenant retrieved_at
-              content_hash derived_from policy_version]
-     :or {derived_from []}}]
-  {:source_type source_type
-   :source_id source_id
+  [& {:keys [source-type source-id principal tenant retrieved-at
+              content-hash derived-from policy-version]
+     :or {derived-from []}}]
+  {:source-type source-type
+   :source-id source-id
    :principal principal
    :tenant tenant
-   :retrieved_at retrieved_at
-   :content_hash content_hash
-   :derived_from derived_from
-   :policy_version policy_version})
+   :retrieved-at retrieved-at
+   :content-hash content-hash
+   :derived-from derived-from
+   :policy-version policy-version})
 
 (defn context-item
   "Build a ContextItem (§5). Every item carries trust, taint, provenance,
    and sensitivity assigned by harness code — never by the LLM."
-  [& {:keys [id role content trust taint_sources provenance sensitivity]
-     :or {taint_sources #{}
+  [& {:keys [id role content trust taint-sources provenance sensitivity]
+     :or {taint-sources #{}
           sensitivity :INTERNAL}}]
   {:id id
    :role role
    :content content
    :trust trust
-   :taint_sources (into #{} taint_sources)
+   :taint-sources (into #{} taint-sources)
    :provenance provenance
    :sensitivity sensitivity})
 
 (defn tool-call
   "Build a ToolCall (§5)."
-  [& {:keys [id tool args target risk side_effecting?
-             idempotency_key arg_sources]}]
+  [& {:keys [id tool args target risk side-effecting?
+             idempotency-key arg-sources]}]
   {:id id
    :tool tool
    :args args
    :target target
    :risk risk
-   :side_effecting? (boolean side_effecting?)
-   :idempotency_key idempotency_key
-   :arg_sources (or arg_sources {})})
+   :side-effecting? (boolean side-effecting?)
+   :idempotency-key idempotency-key
+   :arg-sources (or arg-sources {})})
 
 (defn tool-result
   "Build a ToolResult (§5). Output is UNTRUSTED by default."
-  [& {:keys [call_id status content sensitivity truncated offload_ref?
+  [& {:keys [call-id status content sensitivity truncated offload-ref?
              trust provenance]
      :or {trust :UNTRUSTED}}]
-  {:call_id call_id
+  {:call-id call-id
    :status status
    :content content
    :sensitivity sensitivity
    :truncated (boolean truncated)
-   :offload_ref? (boolean offload_ref?)
+   :offload-ref? (boolean offload-ref?)
    :trust trust
    :provenance provenance})
 
 (defn decision
   "Build a Decision: Allow / Ask / Deny (§PM-1)."
-  [& {:keys [effect reason_codes prompt?]}]
+  [& {:keys [effect reason-codes prompt?]}]
   {:effect effect
-   :reason_codes (vec reason_codes)
+   :reason-codes (vec reason-codes)
    :prompt? (boolean prompt?)})
 
 (defn run-state
   "Build a RunState (§5)."
-  [& {:keys [run_id parent_run_id principal tenant mode status
-              iteration budget_remaining consecutive_violations
-              consecutive_errors active_tool_narrowing_stack checkpoint_id
-              trace_id]}]
-  {:run_id run_id
-   :parent_run_id parent_run_id
+  [& {:keys [run-id parent-run-id principal tenant mode status
+              iteration budget-remaining consecutive-violations
+              consecutive-errors active-tool-narrowing-stack checkpoint-id
+              trace-id]}]
+  {:run-id run-id
+   :parent-run-id parent-run-id
    :principal principal
    :tenant tenant
    :mode mode
    :status status
    :iteration (or iteration 0)
-   :budget_remaining budget_remaining
-   :consecutive_violations (or consecutive_violations 0)
-   :consecutive_errors (or consecutive_errors 0)
-   :active_tool_narrowing_stack (vec active_tool_narrowing_stack)
-   :checkpoint_id checkpoint_id
-   :trace_id trace_id})
+   :budget-remaining budget-remaining
+   :consecutive-violations (or consecutive-violations 0)
+   :consecutive-errors (or consecutive-errors 0)
+   :active-tool-narrowing-stack (vec active-tool-narrowing-stack)
+   :checkpoint-id checkpoint-id
+   :trace-id trace-id})
 
 (defn checkpoint
   "Build a Checkpoint (§CK-1): signed, single-use nonce, binding principal,
    pending call, target, data scope, context hash, policy version,
    pack set digest, expiry."
-  [& {:keys [id run_id principal tenant pending_call_hash target data_scope
-              context_hash policy_version pack_set_digest created_at
-              expires_at nonce status signature]}]
+  [& {:keys [id run-id principal tenant pending-call-hash target data-scope
+              context-hash policy-version pack-set-digest created-at
+              expires-at nonce status signature]}]
   {:id id
-   :run_id run_id
+   :run-id run-id
    :principal principal
    :tenant tenant
-   :pending_call_hash pending_call_hash
+   :pending-call-hash pending-call-hash
    :target target
-   :data_scope data_scope
-   :context_hash context_hash
-   :policy_version policy_version
-   :pack_set_digest pack_set_digest
-   :created_at created_at
-   :expires_at expires_at
+   :data-scope data-scope
+   :context-hash context-hash
+   :policy-version policy-version
+   :pack-set-digest pack-set-digest
+   :created-at created-at
+   :expires-at expires-at
    :nonce nonce
    :status (or status :pending)
    :signature signature})
 
 (defn operation-record
   "Build an OperationRecord (§CK-5): idempotency-keyed state machine."
-  [& {:keys [idem_key state result_ref]}]
-  {:idem_key idem_key
+  [& {:keys [idem-key state result-ref]}]
+  {:idem-key idem-key
    :state (or state :PREPARED)
-   :result_ref result_ref})
+   :result-ref result-ref})
 
 ;; ---- Derived-item helpers ----
 

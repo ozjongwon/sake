@@ -24,7 +24,7 @@
              :max-consecutive-violations 3
              :max-consecutive-errors 3})
 
-(def initial-rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
+(def initial-rs (types/run-state :run-id "r1" :principal "p1" :tenant "t1"
                                  :mode :Edit :status :RUNNING :iteration 0))
 
 (t/deftest cl-3-one-tool-call-per-turn
@@ -48,13 +48,13 @@
 
 (t/deftest cl-2-stop-consecutive-violations
   (t/testing "CL-2: stop when consecutive violations hit limit"
-    (let [rs (assoc initial-rs :consecutive_violations 3)
+    (let [rs (assoc initial-rs :consecutive-violations 3)
           reached (loop/stop-condition-reached? rs config)]
       (t/is reached))))
 
 (t/deftest cl-2-stop-consecutive-errors
   (t/testing "CL-2: stop when consecutive errors hit limit"
-    (let [rs (assoc initial-rs :consecutive_errors 3)
+    (let [rs (assoc initial-rs :consecutive-errors 3)
           reached (loop/stop-condition-reached? rs config)]
       (t/is reached))))
 

@@ -14,7 +14,7 @@
 
 ;; ---- Violation actions ----
 
-(def violation-actions #{:allow :block :feed-back :escalate})
+(def violation-actions #{:ALLOW :BLOCK :FEED_BACK :ESCALATE})
 
 ;; ---- Guardrail protocol ----
 
@@ -31,23 +31,23 @@
 (defn make-guardrail
   "Build a guardrail with a name, violation action, and check function (§GR-1).
    Accepts optional :check-fn and :max-retries as keyword args."
-  [name violation-action & {:keys [check max-retries]
-                            :or {check (fn [input] {:action :allow :reason-codes []})
+  [name violation-action & {:keys [check-fn max-retries]
+                            :or {check-fn (fn [input] {:action :allow :reason-codes []})
                                  max-retries 0}}]
   {:name name
    :violation-action violation-action
-   :check check
+   :check-fn check-fn
    :max-retries max-retries})
 
 ;; ---- Pre-built guardrails ----
 
 (defn redact-pii-guardrail []
   "Redacts PII/PHI/secrets. Violation action: :redact."
-  (make-guardrail :redact-pii :redact))
+  (make-guardrail :redact-pii :REDACT))
 
 (defn injection-scan-guardrail []
   "Scans for prompt injection. Violation action: :block."
-  (make-guardrail :injection-scan :block))
+  (make-guardrail :injection-scan :BLOCK))
 
 ;; ---- Guardrail protocol implementation for maps ----
 
@@ -55,10 +55,10 @@
   clojure.lang.IPersistentMap
   (check [this input]
          (try
-           ((:check this) input)
+           ((:check-fn this) input)
            (catch Throwable t
              ;; GR-2: fail closed on guardrail error
-             {:action :block :reason-codes [:guardrail-error]})))
+             {:action :BLOCK :reason-codes [:guardrail-error]})))
   (violation-action [this]
                     (:violation-action this)))
 
@@ -69,8 +69,8 @@
    Evaluates tool risk, target, data flow, sensitivity, and mode.
    Returns a decision: :ALLOW, :ASK, or :DENY."
   [risk mode call-args context-items
-   & {:keys [side_effecting? hard-policy? taint-state sensitivity-level]
-      :or {side_effecting? false
+   & {:keys [side-effecting? hard-policy? taint-state sensitivity-level]
+      :or {side-effecting? false
            hard-policy? false
            taint-state #{}
            sensitivity-level :INTERNAL}}]
@@ -82,7 +82,7 @@
     ;; PM-2: Plan mode (read-only) denies writes and destructive operations
     (and (= mode :Plan)
          (or (= risk :WRITE) (= risk :DESTRUCTIVE) (= risk :EXTERNAL_EFFECT))
-         side_effecting?)
+         side-effecting?)
     (decision :effect :DENY :reason-codes [:plan-mode-read-only])
 
     ;; PM-2: Taint rule - Ask when untrusted data influences arguments

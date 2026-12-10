@@ -14,9 +14,9 @@
 (t/deftest gr-fail-closed-on-error
   (t/testing "GR-2: if a guardrail errors, fail closed (block)"
     (let [g (gr/make-guardrail :faulty :block
-                               :check (fn [_] (throw (ex-info "boom" {}))))
+                               :check-fn (fn [_] (throw (ex-info "boom" {}))))
           result (gr/check g {:content "test"})]
-      (t/is (= :block (:action result))))))
+      (t/is (= :BLOCK (:action result))))))
 
 (t/deftest gr-capped-feedback-retries
   (t/testing "GR-3: Feed back retries are capped"
@@ -33,7 +33,7 @@
   (t/testing "PM-2: Plan mode denies write/destructive operations"
     (let [decision (gr/authorize :WRITE :Plan {:tool "write-file" :target "/tmp/x.txt"}
                                  []
-                                 :side_effecting? true)]
+                                 :side-effecting? true)]
       (t/is (= :DENY (:effect decision))))))
 
 (t/deftest pm-edit-mode-allows-contained-writes
