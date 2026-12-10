@@ -14,7 +14,12 @@
 
 ;; ---- Violation actions ----
 
-(def violation-actions #{:ALLOW :BLOCK :FEED_BACK :ESCALATE :ABORT})
+(def violation-actions #{:moca.guardrail/ALLOW
+                         :moca.guardrail/BLOCK
+                         :moca.guardrail/FEED_BACK
+                         :moca.guardrail/ESCALATE
+                         :moca.guardrail/ABORT
+                         :moca.guardrail/REDACT})
 
 ;; ---- Guardrail protocol ----
 
@@ -22,7 +27,7 @@
   "A boundary check that declares its violation action (§GR-1)."
   (check [this input]
          "Run the guardrail on input. Returns {:action, :reason-codes} where
-          action is one of :ALLOW, :BLOCK, :FEED_BACK, :ESCALATE, :ABORT.")
+          action is one of :moca.guardrail/ALLOW, :BLOCK, :FEED_BACK, :ESCALATE, :ABORT.")
   (violation-action [this]
                     "The action this guardrail takes on violation (§GR-1)."))
 
@@ -32,7 +37,7 @@
   "Build a guardrail with a name, violation action, and check function (§GR-1).
    Accepts optional :check-fn and :max-retries as keyword args."
   [name violation-action & {:keys [check-fn max-retries]
-                            :or {check-fn (fn [input] {:action :ALLOW :reason-codes []})
+                            :or {check-fn (fn [input] {:action :moca.guardrail/ALLOW :reason-codes []})
                                  max-retries 0}}]
   {:name name
    :violation-action violation-action
@@ -42,12 +47,12 @@
 ;; ---- Pre-built guardrails ----
 
 (defn redact-pii-guardrail []
-  "Redacts PII/PHI/secrets. Violation action: :REDACT."
-  (make-guardrail :redact-pii :REDACT))
+  "Redacts PII/PHI/secrets. Violation action: :moca.guardrail/REDACT."
+  (make-guardrail :redact-pii :moca.guardrail/REDACT))
 
 (defn injection-scan-guardrail []
-  "Scans for prompt injection. Violation action: :BLOCK."
-  (make-guardrail :injection-scan :BLOCK))
+  "Scans for prompt injection. Violation action: :moca.guardrail/BLOCK."
+  (make-guardrail :injection-scan :moca.guardrail/BLOCK))
 
 ;; ---- Guardrail protocol implementation for maps ----
 
@@ -58,7 +63,7 @@
            ((:check-fn this) input)
            (catch Throwable t
              ;; GR-2: fail closed on guardrail error
-             {:action :BLOCK :reason-codes [:guardrail-error]})))
+             {:action :moca.guardrail/BLOCK :reason-codes [:moca.guardrail/GUARDRAIL_ERROR]})))
   (violation-action [this]
                     (:violation-action this)))
 
@@ -67,29 +72,29 @@
 (defn authorize
   "Permission decision (§PM-1, PM-2, PM-4).
    Evaluates tool risk, target, data flow, sensitivity, and mode.
-   Returns a decision: :ALLOW, :ASK, or :DENY."
+   Returns a decision: :moca.decision/ALLOW, :ASK, or :DENY."
   [risk mode call-args context-items
    & {:keys [side-effecting? hard-policy? taint-state sensitivity-level]
       :or {side-effecting? false
            hard-policy? false
            taint-state #{}
-           sensitivity-level :INTERNAL}}]
+           sensitivity-level :moca.sensitivity/INTERNAL}}]
   (cond
     ;; PM-1: Deny for hard policy/confidentiality is not overridable by any mode
     hard-policy?
-    (decision :effect :DENY :reason-codes [:hard-policy])
+    (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/HARD_POLICY])
 
     ;; PM-2: Plan mode (read-only) denies writes and destructive operations
-    (and (= mode :Plan)
-         (or (= risk :WRITE) (= risk :DESTRUCTIVE) (= risk :EXTERNAL_EFFECT))
+    (and (= mode :moca.mode/PLAN)
+         (or (= risk :moca.tool/WRITE) (= risk :moca.tool/DESTRUCTIVE) (= risk :moca.tool/EXTERNAL_EFFECT))
          side-effecting?)
-    (decision :effect :DENY :reason-codes [:plan-mode-read-only])
+    (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/PLAN_MODE_READ_ONLY])
 
     ;; PM-2: Taint rule - Ask when untrusted data influences arguments
-    (or (= taint-state :UNTRACEABLE)
+    (or (= taint-state :moca.trust/UNTRACEABLE)
         (some #(contains? taint-state %) (vals call-args)))
-    (decision :effect :ASK :reason-codes [:taint-rule])
+    (decision :effect :moca.decision/ASK :reason-codes [:moca.guardrail/TAINT_RULE])
 
     ;; Default: Allow for contained, non-sensitive operations
     :else
-    (decision :effect :ALLOW :reason-codes [])))
+    (decision :effect :moca.decision/ALLOW :reason-codes [])))

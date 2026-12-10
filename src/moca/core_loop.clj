@@ -1,6 +1,6 @@
 (ns moca.core-loop
   "Core Loop (§3.1 of docs/ARCHITECTURE.md).
-   Orchestrates one agent run and owns Context and RunState.
+   Orchestrates one agent run, owns Context and RunState.
    Seams (injected, replaceable): build-request, llm-call, validate-call,
    authorize-call, execute-call, append-result, compact. All side effects and
    policy decisions flow through seams so the loop stays pure and testable.")
@@ -19,7 +19,7 @@
   [ctx rs config seams]
   (when (stop-condition-reached? rs config)
     {:ctx ctx
-     :rs (assoc rs :status :STOPPED)
+     :rs (assoc rs :status :moca.run/STOPPED)
      :result :stopped
      :stopped? true})
 
@@ -27,30 +27,30 @@
         response ((:llm-call seams) request)
         kind     (:kind response)]
     (cond
-      (= kind :final-answer)
+      (= kind :moca.response/FINAL_ANSWER)
       ;; CL-5: final answer only after required tool operations known state.
       ;; CL-4: durable commit before status becomes completed.
       {:ctx ctx
-       :rs (assoc rs :status :COMPLETED)
+       :rs (assoc rs :status :moca.run/COMPLETED)
        :result (:answer response)
        :stopped? true}
 
-      (= kind :tool-call)
+      (= kind :moca.response/TOOL_CALL)
       (let [call        (:call response)
             validation  ((:validate-call seams) call)
             decision    ((:authorize-call seams) call validation)
             effect      (:effect decision)]
         (cond
-          (= effect :DENY)
+          (= effect :moca.decision/DENY)
           ;; Sanitized feedback to LLM; count as a violation.
           {:ctx ctx
            :rs (update rs :consecutive-violations inc)
-           :result :denied
+           :result :moca.loop/DENIED
            :stopped? false}
 
-          (= effect :ASK)
+          (= effect :moca.decision/ASK)
           ;; Stage 1: in-process, non-durable Ask (G4). Drop on restart = Deny.
-          {:ctx ctx :rs rs :result :asked :stopped? false}
+          {:ctx ctx :rs rs :result :moca.loop/ASKED :stopped? false}
 
           :else
           ;; ALLOW: execute one tool call (CL-3).
@@ -60,17 +60,17 @@
             {:ctx ctx' :rs rs' :result result :stopped? false})))
 
       :else
-      {:ctx ctx :rs rs :result :unknown-response :stopped? false})))
+      {:ctx ctx :rs rs :result :moca.response/UNKNOWN :stopped? false})))
 
 (defn run-harness
   "CL-4/CL-5: run until a terminal state. Commit before completed; a crash
    before commit never yields completed (the commit is the status transition
-   to :COMPLETED inside process-turn). Returns [result, rs]."
+   to :moca.run/COMPLETED inside process-turn). Returns [result, rs]."
   [ctx rs config seams]
   (loop [ctx ctx
          rs rs]
     (if (stop-condition-reached? rs config)
-      [nil (assoc rs :status :STOPPED)]
+      [nil (assoc rs :status :moca.run/STOPPED)]
       (let [{:keys [ctx rs result stopped?]}
             (process-turn ctx rs config seams)]
         (if stopped?

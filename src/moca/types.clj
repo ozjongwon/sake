@@ -1,47 +1,75 @@
 (ns moca.types
   "Data model for the Agent Harness (§5 of docs/ARCHITECTURE.md).
    All types are plain Clojure maps with documented keys. Every context item
-   carries trust, taint, provenance, and sensitivity assigned by harness code.")
+   carries trust, taint, provenance, and sensitivity assigned by harness code."
+  )
 
-;; ---- Sensitivity levels (§5) ----
-;; A level maps to its ordinal rank, so sensitivity comparison is a simple
-;; lookup and monotonic propagation takes the max rank. One source of truth.
+
+;; ---- Namespaced enum domains ----
+
 (def sensitivity-levels
-  {:PUBLIC 0
-   :INTERNAL 1
-   :CONFIDENTIAL 2
-   :RESTRICTED_PHI_PII 3})
+  #{:moca.sensitivity/PUBLIC
+    :moca.sensitivity/INTERNAL
+    :moca.sensitivity/CONFIDENTIAL
+    :moca.sensitivity/RESTRICTED_PHI_PII})
+
+(def trust-levels
+  #{:moca.trust/TRUSTED
+    :moca.trust/USER
+    :moca.trust/ASSISTANT
+    :moca.trust/UNTRUSTED
+    :moca.trust/UNTRACEABLE})
+
+(def tool-risks
+  #{:moca.tool/READ_ONLY
+    :moca.tool/WRITE
+    :moca.tool/DESTRUCTIVE
+    :moca.tool/EXTERNAL_EFFECT})
+
+(def decision-effects
+  #{:moca.decision/ALLOW
+    :moca.decision/ASK
+    :moca.decision/DENY})
+
+(def op-states
+  #{:moca.operation/PREPARED
+    :moca.operation/EXECUTING
+    :moca.operation/SUCCEEDED
+    :moca.operation/FAILED
+    :moca.operation/UNKNOWN})
+
+(def run-statuses
+  #{:moca.run/RUNNING
+    :moca.run/COMPLETED
+    :moca.run/STOPPED
+    :moca.run/ABORTED})
+
+;; ---- Ranking helpers (work with namespaced values) ----
 
 (defn sensitivity-rank
   "Ordinal rank for monotonic sensitivity comparison. Throws on unknown level."
   [level]
-  (or (sensitivity-levels level)
-      (throw (ex-info (str "Unknown sensitivity level: " level) {:level level}))))
+  (case level
+    :moca.sensitivity/PUBLIC 0
+    :moca.sensitivity/INTERNAL 1
+    :moca.sensitivity/CONFIDENTIAL 2
+    :moca.sensitivity/RESTRICTED_PHI_PII 3
+    (throw (ex-info (str "Unknown sensitivity level: " level) {:level level}))))
 
-;; ---- Trust levels ----
-(def trust-levels #{:TRUSTED :USER :ASSISTANT :UNTRUSTED})
-
-;; ---- Tool risk levels (§5) ----
-(def tool-risks
-  {:READ_ONLY 0
-   :WRITE 1
-   :DESTRUCTIVE 2
-   :EXTERNAL_EFFECT 3})
+(defn max-sensitivity
+  "The max (highest) sensitivity of a collection of levels (§CF-2)."
+  [levels]
+  (when (seq levels)
+    (apply max-key sensitivity-rank levels)))
 
 (defn risk-rank
-  "Ordinal rank for tool risk comparison. Throws on unknown risk."
   [risk]
-  (or (tool-risks risk)
-      (throw (ex-info (str "Unknown tool risk: ") {:risk risk}))))
-
-;; ---- Decision outcomes ----
-(def decision-effects #{:ALLOW :ASK :DENY})
-
-;; ---- Operation record states (§CK-5) ----
-(def op-states #{:PREPARED :EXECUTING :SUCCEEDED :FAILED :UNKNOWN})
-
-;; ---- Run statuses ----
-(def run-statuses #{:RUNNING :COMPLETED :STOPPED :ABORTED})
+  (case risk
+    :moca.tool/READ_ONLY 0
+    :moca.tool/WRITE 1
+    :moca.tool/DESTRUCTIVE 2
+    :moca.tool/EXTERNAL_EFFECT 3
+    (throw (ex-info (str "Unknown tool risk: ") {:risk risk}))))
 
 ;; ---- Constructor helpers ----
 
@@ -64,7 +92,7 @@
    and sensitivity assigned by harness code — never by the LLM."
   [& {:keys [id role content trust taint-sources provenance sensitivity]
      :or {taint-sources #{}
-          sensitivity :INTERNAL}}]
+          sensitivity :moca.sensitivity/INTERNAL}}]
   {:id id
    :role role
    :content content
@@ -90,7 +118,7 @@
   "Build a ToolResult (§5). Output is UNTRUSTED by default."
   [& {:keys [call-id status content sensitivity truncated offload-ref?
              trust provenance]
-     :or {trust :UNTRUSTED}}]
+     :or {trust :moca.trust/UNTRUSTED}}]
   {:call-id call-id
    :status status
    :content content
@@ -101,7 +129,7 @@
    :provenance provenance})
 
 (defn decision
-  "Build a Decision: Allow / Ask / Deny (§PM-1)."
+  "Build a Decision: Allow / Ask / Deny (§PM-1). Delegates to moca.decision."
   [& {:keys [effect reason-codes prompt?]}]
   {:effect effect
    :reason-codes (vec reason-codes)
@@ -147,14 +175,14 @@
    :created-at created-at
    :expires-at expires-at
    :nonce nonce
-   :status (or status :pending)
+   :status (or status :moca.checkpoint/PENDING)
    :signature signature})
 
 (defn operation-record
   "Build an OperationRecord (§CK-5): idempotency-keyed state machine."
   [& {:keys [idem-key state result-ref]}]
   {:idem-key idem-key
-   :state (or state :PREPARED)
+   :state (or state :moca.operation/PREPARED)
    :result-ref result-ref})
 
 ;; ---- Derived-item helpers ----
@@ -168,4 +196,4 @@
   "Sensitivity of a derived item is the max of its inputs (§CF-2)."
   [& sensitivities]
   (when (seq sensitivities)
-    (apply max-key sensitivity-levels sensitivities)))
+    (apply max-key sensitivity-rank sensitivities)))

@@ -12,15 +12,15 @@
   (t/testing "FS DurableStore can commit and recover run state"
     (let [store (ds/fs-store tmp-dir)
           run-id "run-1"
-          state {:run-id run-id :status :RUNNING :iteration 3}]
+          state {:run-id run-id :status :moca.run/RUNNING :iteration 3}]
       (ds/commit! store run-id state)
       (let [recovered (ds/fetch store run-id)]
-        (t/is (= :RUNNING (:status recovered)))
+        (t/is (= :moca.run/RUNNING (:status recovered)))
         (t/is (= 3 (:iteration recovered)))))))
 
 (t/deftest fs-commit-before-completed-semantics
   (t/testing "committed state is durable: read returns what was committed"
     (let [store (ds/fs-store tmp-dir)
           run-id "run-2"]
-      (ds/commit! store run-id {:status :COMPLETED})
-      (t/is (= :COMPLETED (:status (ds/fetch store run-id)))))))
+      (ds/commit! store run-id {:status :moca.run/COMPLETED})
+      (t/is (= :moca.run/COMPLETED (:status (ds/fetch store run-id)))))))
