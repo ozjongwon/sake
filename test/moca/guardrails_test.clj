@@ -8,19 +8,19 @@
 
 (t/deftest gr-guardrail-declares-violation-action
   (t/testing "GR-1: each guardrail declares its violation action"
-    (let [g (gr/make-guardrail :redact-pii :redact)]
-      (t/is (= :redact (:violation-action g))))))
+    (let [g (gr/make-guardrail :redact-pii :REDACT)]
+      (t/is (= :REDACT (:violation-action g))))))
 
 (t/deftest gr-fail-closed-on-error
   (t/testing "GR-2: if a guardrail errors, fail closed (block)"
-    (let [g (gr/make-guardrail :faulty :block
+    (let [g (gr/make-guardrail :faulty :BLOCK
                                :check-fn (fn [_] (throw (ex-info "boom" {}))))
           result (gr/check g {:content "test"})]
       (t/is (= :BLOCK (:action result))))))
 
 (t/deftest gr-capped-feedback-retries
   (t/testing "GR-3: Feed back retries are capped"
-    (let [g (gr/make-guardrail :rate-limit :feed-back :max-retries 2)]
+    (let [g (gr/make-guardrail :rate-limit :FEED_BACK :max-retries 2)]
       (t/is (>= (:max-retries g) 1)))))
 
 (t/deftest pm-allow-ask-deny-outcomes

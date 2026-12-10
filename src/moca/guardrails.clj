@@ -14,7 +14,7 @@
 
 ;; ---- Violation actions ----
 
-(def violation-actions #{:ALLOW :BLOCK :FEED_BACK :ESCALATE})
+(def violation-actions #{:ALLOW :BLOCK :FEED_BACK :ESCALATE :ABORT})
 
 ;; ---- Guardrail protocol ----
 
@@ -22,7 +22,7 @@
   "A boundary check that declares its violation action (§GR-1)."
   (check [this input]
          "Run the guardrail on input. Returns {:action, :reason-codes} where
-          action is one of :allow, :block, :feed-back, :escalate.")
+          action is one of :ALLOW, :BLOCK, :FEED_BACK, :ESCALATE, :ABORT.")
   (violation-action [this]
                     "The action this guardrail takes on violation (§GR-1)."))
 
@@ -32,7 +32,7 @@
   "Build a guardrail with a name, violation action, and check function (§GR-1).
    Accepts optional :check-fn and :max-retries as keyword args."
   [name violation-action & {:keys [check-fn max-retries]
-                            :or {check-fn (fn [input] {:action :allow :reason-codes []})
+                            :or {check-fn (fn [input] {:action :ALLOW :reason-codes []})
                                  max-retries 0}}]
   {:name name
    :violation-action violation-action
@@ -42,11 +42,11 @@
 ;; ---- Pre-built guardrails ----
 
 (defn redact-pii-guardrail []
-  "Redacts PII/PHI/secrets. Violation action: :redact."
+  "Redacts PII/PHI/secrets. Violation action: :REDACT."
   (make-guardrail :redact-pii :REDACT))
 
 (defn injection-scan-guardrail []
-  "Scans for prompt injection. Violation action: :block."
+  "Scans for prompt injection. Violation action: :BLOCK."
   (make-guardrail :injection-scan :BLOCK))
 
 ;; ---- Guardrail protocol implementation for maps ----
