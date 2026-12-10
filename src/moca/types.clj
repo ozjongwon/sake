@@ -18,12 +18,6 @@
   (or (sensitivity-levels level)
       (throw (ex-info (str "Unknown sensitivity level: " level) {:level level}))))
 
-(defn max-sensitivity
-  "The max (highest) sensitivity of a collection of levels (§CF-2)."
-  [levels]
-  (when (seq levels)
-    (apply max-key sensitivity-levels levels)))
-
 ;; ---- Trust levels ----
 (def trust-levels #{:TRUSTED :USER :ASSISTANT :UNTRUSTED})
 

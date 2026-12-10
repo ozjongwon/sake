@@ -4,9 +4,9 @@
 
 (t/deftest sensitivity-max-returns-highest
   (t/testing "§CF-2 monotonic sensitivity: max of inputs"
-    (t/is (= :RESTRICTED_PHI_PII (types/max-sensitivity [:PUBLIC :INTERNAL :RESTRICTED_PHI_PII])))
-    (t/is (= :INTERNAL (types/max-sensitivity [:PUBLIC :INTERNAL])))
-    (t/is (= :CONFIDENTIAL (types/max-sensitivity [:CONFIDENTIAL])))))
+    (t/is (= :RESTRICTED_PHI_PII (types/derived-sensitivity :PUBLIC :INTERNAL :RESTRICTED_PHI_PII)))
+    (t/is (= :INTERNAL (types/derived-sensitivity :PUBLIC :INTERNAL)))
+    (t/is (= :CONFIDENTIAL (types/derived-sensitivity :CONFIDENTIAL)))))
 
 (t/deftest sensitivity-rank-orders-levels
   (t/testing "sensitivity levels are ordered PUBLIC < INTERNAL < CONFIDENTIAL < RESTRICTED_PHI_PII"
