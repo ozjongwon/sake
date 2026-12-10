@@ -1,9 +1,9 @@
 (ns moca.event-bus
-  "Event Bus for observers (§EV-2/4/6, §OB-1/2/3).
-   Async, isolated observer bus. Observers are outside the data path;
-   their failure does not affect the run. Payloads are redacted and
-   sensitivity-filtered before emission."
-  (:require [moca.types :as types]))
+  "Event Bus interface layer (§EV-2/4/6, §OB-1/2/3).
+   Defines the EventBus/Observer protocols so the in-process default can be
+   swapped for Kafka, RabbitMQ, etc. without touching callers.
+   Observers are outside the data path; their failure does not affect the run.
+   Payloads are redacted and sensitivity-filtered before emission.")
 
 ;; ---- Event types ----
 
@@ -26,74 +26,75 @@
 ;; ---- Observer protocol ----
 
 (defprotocol Observer
-  "An async observer that receives events (§EV-2). Observers are isolated;
+  "An observer that receives events (§EV-2). Observers are isolated;
    their failure does not affect the run."
   (on-event [this event]
-            "Handle an event. Implementations must not throw."))
+            "Handle an event. Implementations should not throw."))
 
-;; ---- Event Bus ----
+;; ---- EventBus protocol ----
+
+(defprotocol EventBus
+  "The event bus interface. Implementations may be in-process, Kafka,
+   RabbitMQ, etc. Callers program to this protocol, not a concrete class."
+  (subscribe! [this observer]
+              "Register an observer (§EV-2). Returns the bus.")
+  (unsubscribe! [this observer]
+                "Remove a previously registered observer. Returns the bus.")
+  (emit! [this event]
+         "Emit an event to all subscribers. Payload is redacted before
+          emission (§EV-4, §OB-3). Observer failures are isolated (§EV-2).")
+  (emit-run-start! [this run_id opts]
+                   "Emit a run_start event with required fields (§OB-1).
+                    opts is a map: {:trace_id, :parent_run_id, :principal, :tenant}")
+  (emit-stop! [this run_id status opts]
+              "Emit a terminal stop event carrying terminal status
+               (§EV-6, SM-5). Status must be COMPLETED/STOPPED/ABORTED.
+               opts is a map: {:trace_id}"))
+
+;; ---- In-process implementation (reify) ----
 
 (defn make-event-bus
-  "Build an event bus with optional redaction function (§EV-4, §OB-3).
-   The redact-fn transforms an event map before it reaches observers."
+  "Build an in-process event bus with optional redaction function (§EV-4, §OB-3).
+   The redact-fn transforms an event map before it reaches observers.
+   Returns a value satisfying the EventBus protocol."
   [& {:keys [redact-fn]
       :or {redact-fn identity}}]
-  {:observers (atom [])
-   :redact-fn redact-fn})
+  (let [observers (atom [])]
+    (reify EventBus
+      (subscribe! [this observer]
+        (swap! observers conj observer)
+        this)
 
-(defn subscribe!
-  "Register an observer (§EV-2)."
-  [bus observer]
-  (swap! (:observers bus) conj observer)
-  bus)
+      (unsubscribe! [this observer]
+        (swap! observers #(remove #{observer} %))
+        this)
 
-(defn unsubscribe!
-  "Remove an observer."
-  [bus observer]
-  (swap! (:observers bus) #(remove #{observer} %))
-  bus)
+      (emit! [this event]
+        (let [with-ts (if (contains? event :timestamp)
+                        event
+                        (assoc event :timestamp (System/currentTimeMillis)))
+              redacted (redact-fn with-ts)
+              subs @observers]
+          (doseq [obs subs]
+            (try
+              (on-event obs redacted)
+              (catch Throwable _)))
+          nil))
 
-(defn- redact-event
-  "Apply redaction to event payload before emission (§EV-4, §OB-3)."
-  [bus event]
-  ((:redact-fn bus) event))
+      (emit-run-start! [this run_id opts]
+        (emit! this {:event_type :moca.event/RUN_START
+                     :run_id run_id
+                     :trace_id (:trace_id opts)
+                     :parent_run_id (:parent_run_id opts)
+                     :principal (:principal opts)
+                     :tenant (:tenant opts)
+                     :timestamp (System/currentTimeMillis)}))
 
-(defn emit!
-  "Emit an event to all observers. Payload is redacted before emission
-   (§EV-4, §OB-3). Observer failures are isolated (§EV-2): a throwing
-   observer does not prevent other observers from receiving the event,
-   and emit! returns normally."
-  [bus event]
-  (let [with-ts (if (contains? event :timestamp)
-                  event
-                  (assoc event :timestamp (System/currentTimeMillis)))
-        redacted (redact-event bus with-ts)
-        observers @(:observers bus)]
-    (doseq [obs observers]
-      (try
-        (on-event obs redacted)
-        (catch Throwable _)))
-    nil))
-
-(defn emit-run-start!
-  "Emit a run_start event with required fields (§OB-1)."
-  [bus run_id & {:keys [trace_id parent_run_id principal tenant]}]
-  (emit! bus {:event_type :moca.event/RUN_START
-             :run_id run_id
-             :trace_id trace_id
-             :parent_run_id parent_run_id
-             :principal principal
-             :tenant tenant
-             :timestamp (System/currentTimeMillis)}))
-
-(defn emit-stop!
-  "Emit a terminal stop event carrying terminal status (§EV-6, SM-5).
-   Status must be one of :moca.run/COMPLETED, :STOPPED, :ABORTED."
-  [bus run_id status & {:keys [trace_id]}]
-  (when-not (contains? terminal-statuses status)
-    (throw (ex-info (str "Non-terminal status: " status) {:status status})))
-  (emit! bus {:event_type :moca.event/STOP
-             :run_id run_id
-             :trace_id trace_id
-             :status status
-             :timestamp (System/currentTimeMillis)}))
+      (emit-stop! [this run_id status opts]
+        (when-not (contains? terminal-statuses status)
+          (throw (ex-info (str "Non-terminal status: " status) {:status status})))
+        (emit! this {:event_type :moca.event/STOP
+                     :run_id run_id
+                     :trace_id (:trace_id opts)
+                     :status status
+                     :timestamp (System/currentTimeMillis)})))))

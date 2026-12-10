@@ -51,7 +51,7 @@
                 (on-event [this event]
                   (swap! captured conj event)))]
       (eb/subscribe! bus obs)
-      (eb/emit-run-start! bus "run-1" :trace_id "trace-1" :parent_run_id "parent-1")
+      (eb/emit-run-start! bus "run-1" {:trace_id "trace-1" :parent_run_id "parent-1"})
       (let [event (first @captured)]
         (t/is (= "run-1" (:run_id event)))
         (t/is (= "trace-1" (:trace_id event)))
@@ -97,7 +97,7 @@
                 (on-event [this event]
                   (swap! captured conj event)))]
       (eb/subscribe! bus obs)
-      (eb/emit-stop! bus "run-1" :moca.run/COMPLETED :trace_id "trace-1")
+      (eb/emit-stop! bus "run-1" :moca.run/COMPLETED {:trace_id "trace-1"})
       (let [event (first @captured)]
         (t/is (= :moca.event/STOP (:event_type event)))
         (t/is (= :moca.run/COMPLETED (:status event)))))))
@@ -106,7 +106,7 @@
   (t/testing "EV-6: stop event rejects non-terminal status"
     (let [bus (eb/make-event-bus)]
       (t/is (thrown? clojure.lang.ExceptionInfo
-                     (eb/emit-stop! bus "run-1" :moca.run/RUNNING))))))
+                     (eb/emit-stop! bus "run-1" :moca.run/RUNNING {}))))))
 
 ;; ---- Event types ----
 
@@ -118,13 +118,13 @@
                 (on-event [this event]
                   (swap! captured conj event)))]
       (eb/subscribe! bus obs)
-      (eb/emit-run-start! bus "run-1")
+      (eb/emit-run-start! bus "run-1" {})
       (eb/emit! bus {:event_type :moca.event/LLM_REQUEST :run_id "run-1"})
       (eb/emit! bus {:event_type :moca.event/LLM_RESPONSE :run_id "run-1"})
       (eb/emit! bus {:event_type :moca.event/GUARDRAIL_DECISION :run_id "run-1"})
       (eb/emit! bus {:event_type :moca.event/PRE_TOOL_USE :run_id "run-1"})
       (eb/emit! bus {:event_type :moca.event/POST_TOOL_USE :run_id "run-1"})
-      (eb/emit-stop! bus "run-1" :moca.run/COMPLETED)
+      (eb/emit-stop! bus "run-1" :moca.run/COMPLETED {})
       (let [types (set (map :event_type @captured))]
         (t/is (= #{:moca.event/RUN_START
                    :moca.event/LLM_REQUEST
