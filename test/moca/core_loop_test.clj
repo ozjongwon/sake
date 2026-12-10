@@ -3,53 +3,71 @@
             [moca.types :as types]
             [moca.core-loop :as loop]))
 
-(def fake-seams {:build-request (constantly {:msgs []})
-                 :llm-call (constantly {:kind :final-answer :answer "done"})
-                 :validate-call (constantly {:ok true})
-                 :authorize-call (constantly {:effect :ALLOW})
-                 :execute-call (constantly {:status :succeeded :content "result"})
-                 :append-result (fn [ctx result] (conj ctx result))
-                 :compact (constantly [])})
+(defn seams-with [& {:keys [llm-call execute-call validate-call authorize-call
+                              build-request append-result compact]
+                    :or {llm-call (constantly {:kind :final-answer :answer "done"})
+                         execute-call (constantly {:status :succeeded :content "result"})
+                         validate-call (constantly {:ok true})
+                         authorize-call (constantly {:effect :ALLOW})
+                         build-request (constantly {:msgs []})
+                         append-result (fn [ctx result] (conj ctx result))
+                         compact (constantly [])}}]
+  {:build-request build-request
+   :llm-call llm-call
+   :validate-call validate-call
+   :authorize-call authorize-call
+   :execute-call execute-call
+   :append-result append-result
+   :compact compact})
 
 (def config {:max-iterations 10
              :max-consecutive-violations 3
              :max-consecutive-errors 3})
 
+(def initial-rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
+                                 :mode :Edit :status :RUNNING :iteration 0))
+
 (t/deftest cl-3-one-tool-call-per-turn
-  (t/testing "CL-3: loop processes at most one tool call per model turn"
-    (let [ctx []
-          rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
-                              :mode :Edit :status :RUNNING :iteration 0)
-          result (loop/process-turn ctx rs config fake-seams)]
-      (t/is (not (nil? result))))))
+  (t/testing "CL-3: exactly one tool call is executed per model turn"
+    (let [calls (atom [])
+          seams (seams-with :execute-call (fn [call] (swap! calls conj call) {:status :succeeded :content "x"})
+                            :llm-call (constantly {:kind :tool-call :call {:id "c1"}}))
+          ctx []
+          rs initial-rs
+          {:keys [result rs stopped?]} (loop/process-turn ctx rs config seams)]
+      (t/is (= 1 (count @calls)))              ; one execute-call
+      (t/is (= 1 (:iteration rs)))            ; iteration advanced once
+      (t/is (not stopped?))                    ; turn not stopped
+      (t/is (= :succeeded (:status result))))))
 
 (t/deftest cl-2-stop-max-iterations
   (t/testing "CL-2: stop when max iterations reached"
-    (let [rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
-                              :mode :Edit :status :RUNNING :iteration 10)
+    (let [rs (assoc initial-rs :iteration 10)
           reached (loop/stop-condition-reached? rs config)]
       (t/is reached))))
 
 (t/deftest cl-2-stop-consecutive-violations
   (t/testing "CL-2: stop when consecutive violations hit limit"
-    (let [rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
-                              :mode :Edit :status :RUNNING :iteration 0
-                              :consecutive_violations 3)
+    (let [rs (assoc initial-rs :consecutive_violations 3)
           reached (loop/stop-condition-reached? rs config)]
       (t/is reached))))
 
 (t/deftest cl-2-stop-consecutive-errors
   (t/testing "CL-2: stop when consecutive errors hit limit"
-    (let [rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
-                              :mode :Edit :status :RUNNING :iteration 0
-                              :consecutive_errors 3)
+    (let [rs (assoc initial-rs :consecutive_errors 3)
           reached (loop/stop-condition-reached? rs config)]
       (t/is reached))))
 
-(t/deftest cl-4-run-not-completed-unless-committed
-  (t/testing "CL-4: run status is not completed unless committed"
-    (let [rs (types/run-state :run_id "r1" :principal "p1" :tenant "t1"
-                              :mode :Edit :status :RUNNING :iteration 0)
-          result (loop/run-harness [] rs config fake-seams)
-          status (:status (second result))]
-      (t/is (or (= :STOPPED status) (= :COMPLETED status))))))
+(t/deftest cl-4-run-harness-completes-on-final-answer
+  (t/testing "CL-4/CL-5: run reaches COMPLETED when LLM returns final answer"
+    (let [seams (seams-with :llm-call (constantly {:kind :final-answer :answer "done"}))
+          [result rs] (loop/run-harness [] initial-rs config seams)]
+      (t/is (= :COMPLETED (:status rs)))
+      (t/is (= "done" result)))))
+
+(t/deftest cl-4-run-harness-stops-on-limit
+  (t/testing "CL-2: run-harness reaches STOPPED when stop condition already met"
+    (let [rs (assoc initial-rs :iteration 10)
+          [result rs] (loop/run-harness [] rs config (seams-with))]
+      (t/is (= :STOPPED (:status rs)))
+      (t/is (nil? result)))))
