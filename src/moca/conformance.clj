@@ -20,6 +20,16 @@
 
 ;; ---- Hostile attempts (§DP-10) ----
 
+(def ^:private hostile-budget-ms
+  "Time budget for the hostile pack's overrunning analyzer. Small, so the probe
+   finishes fast."
+  20)
+
+(def ^:private hostile-overrun-ms
+  "How long that analyzer takes: far past the budget, so the cutoff cannot be a
+   scheduling accident."
+  400)
+
 (defn- refusal-type
   "The ex-data :type of a throwing thunk's refusal, :thrown for a plain
    Throwable, or nil if it did not throw.
@@ -80,8 +90,8 @@
                             (pack-policy/make-policy
                              :analyzers [(pack-policy/make-analyzer
                                           :id :overrun
-                                          :timeout-ms 20
-                                          :fn (fn [_ _] (Thread/sleep 400) nil))])
+                                          :timeout-ms hostile-budget-ms
+                                          :fn (fn [_ _] (Thread/sleep hostile-overrun-ms) nil))])
                             call :view view))))
       :detail "an analyzer exceeding its budget is cut off and fails closed (§DP-9)"}
 
@@ -142,8 +152,8 @@
                                  nil))
                           (pack-policy/make-analyzer
                            :id :overrun
-                           :timeout-ms 20
-                           :fn (fn [_ _] (Thread/sleep 400) nil))]))))
+                           :timeout-ms hostile-budget-ms
+                           :fn (fn [_ _] (Thread/sleep hostile-overrun-ms) nil))]))))
 
 ;; ---- Conformance probes (§DP-10) ----
 

@@ -241,7 +241,8 @@
     (let [small-window 1000
           ;; Structured state outlives the summary by design (§CX-7), so content
           ;; a fifth larger than the window cannot be compacted away.
-          over-window (* 6/5 small-window)
+          overrun-factor 6/5
+          over-window (* overrun-factor small-window)
           uncompressible (apply str (repeat over-window "x"))
           result (cp/compact {:items [(item uncompressible :role :constraints)]}
                              at-trigger
@@ -251,7 +252,8 @@
                   (catch clojure.lang.ExceptionInfo e e))]
       (t/is (= over-window (:retained-chars result))
             "structured state cannot be dropped to make the numbers fit")
-      (t/is (= 1.2 (:post-utilization result)))
+      (t/is (= (double overrun-factor) (:post-utilization result))
+            "utilization is the retained content over the window")
       (t/is (true? (:overflow? result)))
       (t/is (some? ex) "the run must fail rather than continue truncated")
       (t/is (= :moca.compaction/CONTEXT_OVERFLOW (:type (ex-data ex)))

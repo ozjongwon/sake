@@ -9,6 +9,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [moca.audit :as audit]
+            [moca.config :as cfg]
             [moca.digest :as digest]
             [moca.types :as types]))
 
@@ -65,13 +66,14 @@
            risk :moca.tool/EXTERNAL_EFFECT
            schema {}
            scopes #{}
-           timeout-ms 30000
            idempotency-support :none}}]
   {:name name
    :risk risk
    :schema schema
    :scopes scopes
-   :timeout-ms timeout-ms
+   ;; Defaulted at the point of use, not with `:or`: a pack forwarding an
+   ;; explicit nil must not end up with an unbounded tool.
+   :timeout-ms (or timeout-ms cfg/sandbox-timeout-ms)
    :idempotency-support idempotency-support
    :execute-fn execute-fn
    :validate-fn validate-fn

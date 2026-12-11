@@ -121,7 +121,8 @@
         size (count content)]
     (if (> size size-cap)
       (assoc result
-             :content (str (subs content 0 head-chars) "..." (subs content (- size tail-chars)))
+             :content (str (subs content 0 head-chars) cfg/truncation-marker
+                           (subs content (- size tail-chars)))
              :truncated true
              :offload-ref (str "offload-" (java.util.UUID/randomUUID)))
       (assoc result :truncated false))))

@@ -44,7 +44,7 @@
 (defn- truncate
   [content max-chars]
   (if (> (count content) max-chars)
-    {:content (str (subs content 0 max-chars) "...")
+    {:content (str (subs content 0 max-chars) cfg/truncation-marker)
      :truncated? true}
     {:content content :truncated? false}))
 

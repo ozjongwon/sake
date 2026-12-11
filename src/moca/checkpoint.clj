@@ -207,10 +207,16 @@
 
 (def ^:private secure-random (SecureRandom.))
 
+(def ^:private nonce-bytes
+  "Nonce width in bytes (128 bits). Named because the guess-resistance of a
+   single-use nonce (§CK-4) is this number, and it should not read as an
+   arbitrary 16 in the middle of a function."
+  16)
+
 (defn- new-nonce
   "Unguessable single-use nonce."
   []
-  (let [bs (byte-array 16)]
+  (let [bs (byte-array nonce-bytes)]
     (.nextBytes secure-random bs)
     (hex bs)))
 

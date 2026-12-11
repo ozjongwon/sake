@@ -140,7 +140,7 @@
           short (cp/invoke-provider (cp/make-context-provider :name :short
                                                               :fn (fn [_] "x")))]
       (t/is (true? (:truncated? capped)))
-      (t/is (= (+ cap-chars (count "...")) (count (:content capped)))
+      (t/is (= (+ cap-chars (count cfg/truncation-marker)) (count (:content capped)))
             "the cap plus the truncation marker, asserted tightly")
       (t/is (= (apply str (repeat cap-chars "x")) (subs (:content capped) 0 cap-chars))
             "the head of the content survives verbatim")
@@ -184,13 +184,15 @@
 
 (t/deftest dp-5-context-provider-gets-a-read-only-view
   (t/testing "DP-5: a provider reads the context and cannot change it"
-    (let [reader (cp/make-context-provider :name :reader
+    (let [items [{:a 1} {:b 2}]
+          reader (cp/make-context-provider :name :reader
                                            :fn (fn [ctx] (str (count (:items ctx)) " items")))
           mutator (cp/make-context-provider :name :mutator
                                             :fn (fn [ctx] (assoc ctx :items [])))
-          read-result (cp/invoke-provider reader {:items [{:a 1} {:b 2}]})
-          write-result (cp/invoke-provider mutator {:items [{:a 1}]})]
-      (t/is (= "2 items" (:content read-result)) "the view reads like the map")
+          read-result (cp/invoke-provider reader {:items items})
+          write-result (cp/invoke-provider mutator {:items items})]
+      (t/is (= (str (count items) " items") (:content read-result))
+            "the view reads like the map")
       (t/is (false? (:error? read-result)))
       (t/is (true? (:error? write-result)) "mutating the context throws, it is not ignored")
       (t/is (true? (:omit? write-result))))))

@@ -179,7 +179,7 @@
 
 (defn- cap-external [content]
   (if (> (count content) cfg/max-external-content-chars)
-    (str (subs content 0 cfg/max-external-content-chars) "...")
+    (str (subs content 0 cfg/max-external-content-chars) cfg/truncation-marker)
     content))
 
 ;; ---- Escape external content ----

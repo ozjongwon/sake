@@ -20,6 +20,13 @@
 
 ;; ---- Context limits (CX-4) ----
 
+(def truncation-marker
+  "What stands in for removed content when a value is truncated (§OF-3, §CX-4).
+
+   Shared rather than repeated: a model reading a request sees one marker, and a
+   test that counts characters can count this."
+  "...")
+
 (def max-external-content-chars
   "Maximum length for external (UNTRUSTED) content blocks in context (§CX-4)."
   2000)
