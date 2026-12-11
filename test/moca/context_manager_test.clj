@@ -2,20 +2,26 @@
   (:require [clojure.string :as str]
             [clojure.test :as t]
             [moca.context-manager :as cm]
-            [moca.config :as cfg]))
-
-(def ^:private prefix-end-marker "--- End Prefix ---")
-
-(defn- prefix-of
-  "The stable prefix of a serialized request, up to and including the end
-   marker. CX-3 is a claim about exactly these bytes."
-  [serialized]
-  (let [end (.indexOf serialized prefix-end-marker)]
-    (if (neg? end)
-      serialized
-      (subs serialized 0 (+ end (count prefix-end-marker))))))
+            [moca.config :as cfg]
+            [moca.serializer-support :as ser]))
 
 ;; ---- CX-3: Prefix stability ----
+
+(t/deftest cx-3-prefix-cut-fails-loudly-without-a-marker
+  (t/testing "CX-3: a renamed heading fails the assertion instead of weakening it"
+    ;; The cut is what makes a prefix assertion a claim about bytes. If the
+    ;; serializer's heading moves, this must be an error, not the whole request.
+    (t/is (thrown? clojure.lang.ExceptionInfo (ser/prefix-of "no marker here"))
+          "a missing prefix marker is an error")
+    (t/is (thrown? clojure.lang.ExceptionInfo
+                   (ser/tail-of "head --- End Prefix --- tail"))
+          "a missing tail marker is an error")
+    (t/is (= "head --- End Prefix ---"
+             (ser/prefix-of "head --- End Prefix --- tail"))
+          "a present marker still cuts where it always did")
+    (t/is (ser/in-tail? "--- End Prefix ---\n--- Tail (Volatile State) ---\nv" "v"))
+    (t/is (not (ser/in-tail? "--- End Prefix ---\n--- Tail (Volatile State) ---\nv" "absent"))
+          "an absent needle is false, not a -1 that satisfies a comparison")))
 
 (t/deftest cx-3-deterministic-serialization
   (let [item  {:role :user :content "hello"
@@ -65,7 +71,7 @@
                                    :fixed-tooling []
                                    :tail-state {:budget-remaining 500
                                                 :iteration 3}})
-          prefix (prefix-of (cm/serialize-request ctx))]
+          prefix (ser/prefix-of (cm/serialize-request ctx))]
       ;; Golden: states what the prefix must be, rather than guessing what it
       ;; must not contain. No clock, no generated id, no budget value can reach
       ;; these bytes without failing here.
@@ -76,7 +82,7 @@
                     "<context-entry role=\"user\" trust=\"USER\" sensitivity=\"INTERNAL\">\n"
                     "hello\n"
                     "</context-entry>\n"
-                    prefix-end-marker)
+                    ser/prefix-end-marker)
                prefix))
       (t/is (str/includes? (cm/serialize-request ctx) "budget-remaining")
             "the volatile state is present, but only after the marker"))))
@@ -91,11 +97,11 @@
                     :sensitivity :moca.sensitivity/INTERNAL}
           serialize-with-tail
           (fn [tail-state]
-            (prefix-of (cm/serialize-request
-                        (cm/build-context {:run-id "run-1"
-                                           :items [item]
-                                           :fixed-tooling []
-                                           :tail-state tail-state}))))]
+            (ser/prefix-of (cm/serialize-request
+                            (cm/build-context {:run-id "run-1"
+                                               :items [item]
+                                               :fixed-tooling []
+                                               :tail-state tail-state}))))]
       (t/is (= (serialize-with-tail {:clock "2025-01-01T00:00:00"
                                      :budget-remaining 500})
                (serialize-with-tail {:clock "2025-06-30T23:59:59"
@@ -142,8 +148,11 @@
         serialized (cm/serialize-request ctx)]
     (t/is (re-find #"budget-remaining" serialized))
     (t/is (re-find #"iteration" serialized))
-    (t/is (> (.indexOf serialized "budget-remaining")
-             (.indexOf serialized "hello")))))
+    (t/is (str/includes? (ser/prefix-of serialized) "hello")
+          "the context item is in the stable prefix")
+    (t/is (ser/in-tail? serialized "budget-remaining")
+          "the injected state arrives after the tail marker, not inside the prefix")
+    (t/is (ser/in-tail? serialized "iteration"))))
 
 (t/deftest cx-4-harness-computed-tail-values-are-trusted
   (t/testing "CX-4/DP-5: only harness-tail-entry produces a TRUSTED block"
@@ -162,7 +171,7 @@
                              ;; Provider output with no label at all.
                              :branch {:content "feature/x"}}})
           serialized (cm/serialize-request ctx)
-          tail (subs serialized (.indexOf serialized "--- Tail"))]
+          tail (ser/tail-of serialized)]
       (t/is (str/includes? tail "<tail-entry key=\"iteration\" trust=\"TRUSTED\">\n3\n</tail-entry>"))
       (t/is (str/includes? tail "<tail-entry key=\"budget-remaining\" trust=\"TRUSTED\">\n500\n</tail-entry>"))
       (t/is (str/includes? tail "<tail-entry key=\"policy\" trust=\"TRUSTED\">\nINTERNAL\n</tail-entry>"))
@@ -195,7 +204,7 @@
                                  :tail-state {:branch {:content evil
                                                        :trust :moca.trust/UNTRUSTED}}})
           serialized (cm/serialize-request ctx)
-          tail (subs serialized (.indexOf serialized "--- Tail"))]
+          tail (ser/tail-of serialized)]
       ;; Fidelity: real newlines and quotes survive, so a diff still reads.
       (t/is (str/includes? serialized "line1\nline2 \"quoted\""))
       ;; Structure: the injected tags are inert.
