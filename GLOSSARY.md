@@ -39,6 +39,9 @@ Integrity/untrusted influence. Monotonic: derived items inherit the union of the
 **Provenance**
 `source_type, source_id, principal, tenant, retrieved_at, content_hash, derived_from[], policy_version`. Assigned by harness code, never by the LLM.
 
+**Harness-computed**
+A value whose *information* originates in harness-owned state under a fixed schema — RunState counters (`iteration`, `budget_remaining`), `mode`, `policy_version`, `pack_set_digest`, a deployment-chosen label — as opposed to a value carried in from outside (tool output, provider text, workspace files, user input). Only harness-computed values may render as `TRUSTED` in the request tail, and only with policy approval (`DP-5`). The test is where the information came from, not whether the text looks safe: a summary the harness produces *from* untrusted inputs is derived and stays tainted (`TF-3`), so it is not harness-computed in this sense. `context-manager/harness-tail-entry` is the only constructor that mints a trusted tail entry; a context provider's `:harness-computed?` flag is a request, not a verdict.
+
 **ContextItem**
 `{ id, role, content, trust, taint_sources, sensitivity, provenance }`.
 
