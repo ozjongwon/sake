@@ -36,28 +36,59 @@
        :stopped? true}
 
       (= kind :moca.response/TOOL_CALL)
-      (let [call        (:call response)
-            validation  ((:validate-call seams) call)
-            decision    ((:authorize-call seams) call validation)
-            effect      (:effect decision)]
-        (cond
-          (= effect :moca.decision/DENY)
-          ;; Sanitized feedback to LLM; count as a violation.
-          {:ctx ctx
-           :rs (update rs :consecutive-violations inc)
-           :result :moca.loop/DENIED
-           :stopped? false}
+      (let [call (:call response)]
+        (if-let [dispatch-call (:dispatch-call seams)]
+          ;; Delegated path: moca.dispatcher owns ids, guardrails, permissions,
+          ;; interceptors, checkpoints, and audit ordering.
+          (let [{dispatched :outcome rs' :rs dispatched-result :result}
+                (dispatch-call ctx rs call)]
+            (case dispatched
+              :moca.dispatch/EXECUTED
+              {:ctx ((:append-result seams) ctx dispatched-result)
+               :rs rs' :result dispatched-result :stopped? false}
 
-          (= effect :moca.decision/ASK)
-          ;; Stage 1: in-process, non-durable Ask (G4). Drop on restart = Deny.
-          {:ctx ctx :rs rs :result :moca.loop/ASKED :stopped? false}
+              :moca.dispatch/ASKED
+              {:ctx ctx :rs rs' :result :moca.loop/ASKED :stopped? false}
 
-          :else
-          ;; ALLOW: execute one tool call (CL-3).
-          (let [result ((:execute-call seams) call)
-                ctx'   ((:append-result seams) ctx result)
-                rs'    (assoc rs :iteration (inc (:iteration rs)))]
-            {:ctx ctx' :rs rs' :result result :stopped? false})))
+              :moca.dispatch/DENIED
+              {:ctx ctx :rs rs' :result :moca.loop/DENIED :stopped? false}
+
+              :moca.dispatch/REJECTED
+              {:ctx ctx :rs rs' :result :moca.loop/REJECTED :stopped? false}
+
+              :moca.dispatch/BLOCKED
+              {:ctx ctx :rs rs' :result :moca.loop/BLOCKED :stopped? false}
+
+              ;; An outcome the loop does not understand must not continue.
+              {:ctx ctx
+               :rs (update rs' :consecutive-errors inc)
+               :result :moca.loop/BLOCKED
+               :stopped? false}))
+
+          ;; Legacy in-loop path, retained for callers that have not wired the
+          ;; dispatcher (Stage 1 seams).
+          (let [validation  ((:validate-call seams) call)
+                decision    ((:authorize-call seams) call validation)
+                effect      (:effect decision)]
+            (cond
+              (= effect :moca.decision/DENY)
+              ;; Sanitized feedback to LLM; count as a violation.
+              {:ctx ctx
+               :rs (update rs :consecutive-violations inc)
+               :result :moca.loop/DENIED
+               :stopped? false}
+
+              (= effect :moca.decision/ASK)
+              ;; In-process, non-durable Ask (Stage 1, G4). Durable checkpoints
+              ;; come from the dispatcher path above.
+              {:ctx ctx :rs rs :result :moca.loop/ASKED :stopped? false}
+
+              :else
+              ;; ALLOW: execute one tool call (CL-3).
+              (let [result ((:execute-call seams) call)
+                    ctx'   ((:append-result seams) ctx result)
+                    rs'    (assoc rs :iteration (inc (:iteration rs)))]
+                {:ctx ctx' :rs rs' :result result :stopped? false})))))
 
       :else
       {:ctx ctx :rs rs :result :moca.response/UNKNOWN :stopped? false})))
