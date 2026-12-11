@@ -74,6 +74,14 @@
 
 ;; ---- Hooks and pack code (EV-1, EV-5, DP-9) ----
 
+(def supervised-max-threads
+  "Ceiling on concurrent threads for time-limited untrusted work (§EV-5, §DP-9).
+
+   A bound, not a throughput setting: every call site runs one hook, analyzer or
+   provider at a time, so this exists to stop leaked threads accumulating, not to
+   tune parallelism. Work past the ceiling is refused rather than queued."
+  8)
+
 (def interceptor-timeout-ms
   "Time budget for one pre_tool_use interceptor (§EV-1: time-limited). A
    security-category interceptor that exceeds it fails closed."
