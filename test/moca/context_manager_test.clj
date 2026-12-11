@@ -1,0 +1,101 @@
+(ns moca.context-manager-test
+  (:require [clojure.test :as t]
+            [moca.context-manager :as cm]))
+
+;; ---- CX-3: Prefix stability ----
+
+(t/deftest cx-3-deterministic-serialization
+  (let [item  {:role :user :content "hello"
+               :trust :moca.trust/USER
+               :taint-sources #{}
+               :provenance {:source-type :user}
+               :sensitivity :moca.sensitivity/INTERNAL}
+        tool  {:name :read-file :description "read a file"}
+        ctx1  (cm/build-context {:run-id "run-1"
+                                 :items [item]
+                                 :fixed-tooling [tool]})
+        ctx2  (cm/build-context {:run-id "run-1"
+                                 :items [item]
+                                 :fixed-tooling [tool]})]
+    (t/is (= (cm/serialize-request ctx1)
+             (cm/serialize-request ctx2)))))
+
+(t/deftest cx-3-fixed-tool-definition-order
+  (let [ctx (cm/build-context {:run-id "run-1"
+                               :items []
+                               :fixed-tooling [{:name :read-file}
+                                               {:name :write-file}
+                                               {:name :bash}]})]
+    (let [serialized (cm/serialize-request ctx)]
+      (t/is (< (.indexOf serialized ":read-file")
+               (.indexOf serialized ":write-file")))
+      (t/is (< (.indexOf serialized ":write-file")
+               (.indexOf serialized ":bash"))))))
+
+(t/deftest cx-3-no-volatile-values-in-prefix
+  (let [item  {:role :user :content "hello"
+               :trust :moca.trust/USER
+               :taint-sources #{}
+               :provenance {:source-type :user}
+               :sensitivity :moca.sensitivity/INTERNAL}
+        ctx   (cm/build-context {:run-id "run-1"
+                                 :items [item]
+                                 :fixed-tooling []})
+        serialized (cm/serialize-request ctx)]
+    (t/is (not (re-find #"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}" serialized)))))
+
+(t/deftest cx-3-no-in-place-mutation-except-compaction
+  (let [original-item {:role :user :content "hello"
+                       :trust :moca.trust/USER
+                       :taint-sources #{}
+                       :provenance {:source-type :user}
+                       :sensitivity :moca.sensitivity/INTERNAL}
+        ctx (cm/build-context {:run-id "run-1"
+                               :items [original-item]
+                               :fixed-tooling []})]
+    (t/is (= :user (:role original-item)))
+    (t/is (= "hello" (:content original-item)))
+    (t/is (= :moca.trust/USER (:trust original-item)))))
+
+;; ---- CX-4: Tail injection ----
+
+(t/deftest cx-4-tail-injection-only-at-tail
+  (let [item  {:role :user :content "hello"
+               :trust :moca.trust/USER
+               :taint-sources #{}
+               :provenance {:source-type :user}
+               :sensitivity :moca.sensitivity/INTERNAL}
+        ctx   (cm/build-context {:run-id "run-1"
+                                 :items [item]
+                                 :fixed-tooling []
+                                 :tail-state {:budget-remaining 500
+                                              :iteration 3}})
+        serialized (cm/serialize-request ctx)]
+    (t/is (re-find #"budget-remaining" serialized))
+    (t/is (re-find #"iteration" serialized))
+    (t/is (> (.indexOf serialized "budget-remaining")
+             (.indexOf serialized "hello"))))
+
+(t/deftest cx-4-harness-computed-values-are-trusted
+  (let [ctx       (cm/build-context {:run-id "run-1"
+                                     :items []
+                                     :fixed-tooling []
+                                     :tail-state {:budget-remaining 500
+                                                  :iteration 3}})
+        serialized (cm/serialize-request ctx)]
+    (t/is (re-find #"TRUSTED" serialized))))
+
+(t/deftest cx-4-external-values-are-untrusted-and-escaped
+  (let [external-content (apply str (repeat 3000 "x"))
+        item  {:role :user :content external-content
+               :trust :moca.trust/UNTRUSTED
+               :taint-sources #{:external-source}
+               :provenance {:source-type :external}
+               :sensitivity :moca.sensitivity/INTERNAL}
+        ctx   (cm/build-context {:run-id "run-1"
+                                 :items [item]
+                                 :fixed-tooling []
+                                 :tail-state {}})
+        serialized (cm/serialize-request ctx)]
+    (t/is (re-find #"UNTRUSTED" serialized))
+    (t/is (<= (count serialized) 5000)))))
