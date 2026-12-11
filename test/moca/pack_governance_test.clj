@@ -227,7 +227,8 @@
           resume (fn [ck pack-set-digest]
                    (checkpoint/resume :ck ck :secret "s" :store store
                                       :nonce-store nonces :principal "alice"
-                                      :now 1000 :pack-set-digest pack-set-digest
+                                      :clock (constantly 1000)
+                                      :pack-set-digest pack-set-digest
                                       :reauthorize (constantly {:effect :moca.decision/ASK})))]
 
       (t/is (not= digest-before digest-after))

@@ -1,7 +1,8 @@
 (ns moca.checkpoint-test
   (:require [clojure.java.io :as io]
             [clojure.test :as t]
-            [moca.checkpoint :as ck])
+            [moca.checkpoint :as ck]
+            [moca.config :as cfg])
   (:import (java.util.concurrent CountDownLatch)))
 
 ;; ---- Fixtures ----
@@ -81,21 +82,26 @@
            :ttl-ms ttl-ms))
 
 (defn- resume-ck
-  [checkpoint & {:keys [store nonces principal now decision reauthorize call
-                        context-hash policy-version pack-set-digest data-scope]}]
-  (ck/resume :ck checkpoint
-             :secret secret
-             :store store
-             :nonce-store nonces
-             :principal (or principal "alice")
-             :now (or now t0)
-             :decision (or decision :approve)
-             :reauthorize reauthorize
-             :pending-call call
-             :context-hash context-hash
-             :policy-version policy-version
-             :pack-set-digest pack-set-digest
-             :data-scope data-scope))
+  [checkpoint & {:keys [store nonces principal clock decision reauthorize call
+                        context-hash policy-version pack-set-digest data-scope
+                        skew-ms]}]
+  ;; Built as a map so an unspecified `:skew-ms` stays absent: an explicit nil
+  ;; would override the configured tolerance instead of defaulting to it.
+  (ck/resume
+   (cond-> {:ck checkpoint
+            :secret secret
+            :store store
+            :nonce-store nonces
+            :principal (or principal "alice")
+            :clock (or clock (constantly t0))
+            :decision (or decision :approve)
+            :reauthorize reauthorize
+            :pending-call call
+            :context-hash context-hash
+            :policy-version policy-version
+            :pack-set-digest pack-set-digest
+            :data-scope data-scope}
+     (some? skew-ms) (assoc :skew-ms skew-ms))))
 
 ;; ---- CK-1: what a checkpoint binds ----
 
@@ -260,7 +266,10 @@
     (let [{:keys [store nonces]} (stores)
           checkpoint (mint-ck {:store store} :ttl-ms 1000)
           late (+ t0 2000)
-          result (resume-ck checkpoint :store store :nonces nonces :now late)]
+          result (resume-ck checkpoint :store store :nonces nonces
+                           ;; Expiry, not tolerance: no skew allowance here.
+                           :skew-ms 0
+                           :clock (constantly late))]
       (t/is (= :moca.checkpoint/REJECTED (:outcome result)))
       (t/is (= :expired (:reason result)))
       (t/is (= :moca.checkpoint/EXPIRED (:status (ck/fetch store (:id checkpoint))))))))
@@ -278,6 +287,60 @@
         (let [result (resume-ck checkpoint :store store :nonces nonces)]
           (t/is (= :moca.checkpoint/REJECTED (:outcome result)))
           (t/is (= :not-pending (:reason result))))))))
+
+;; ---- T19 / CK-7, CK-8: trusted clock and absolute expiry ----
+
+(t/deftest ck-7-skew-tolerance-is-the-configured-thirty-seconds
+  ;; The one place the spec number appears; the T19 tests below derive from `cfg`.
+  (t/is (= 30000 cfg/checkpoint-clock-skew-ms)))
+
+(t/deftest ck-8-expiry-is-an-absolute-instant
+  (t/testing "CK-8: expires-at is resolved at mint and read as-is at verify"
+    (let [{:keys [store]} (stores)
+          checkpoint (mint-ck {:store store} :ttl-ms 1000)]
+      (t/is (= t0 (:created-at checkpoint)))
+      (t/is (= (+ t0 1000) (:expires-at checkpoint))
+            "expires-at is created-at plus the ttl, as an absolute epoch ms")
+      (t/is (not (contains? checkpoint :ttl-ms))
+            "no relative TTL is stored, so no replica can re-derive expiry")
+      (t/is (= :ok (:status (ck/verify checkpoint :secret secret :skew-ms 0
+                                       :clock (constantly (+ t0 1000)))))
+            "alive at exactly expires-at")
+      (t/is (= :expired (:reason (ck/verify checkpoint :secret secret :skew-ms 0
+                                            :clock (constantly (+ t0 1001)))))
+            "gone one millisecond later"))))
+
+(t/deftest t19-a-lagging-verifier-clock-is-rejected
+  (t/testing "T19/CK-7: a replica whose clock lags the mint beyond the skew cannot verify"
+    (let [{:keys [store nonces]} (stores)
+          checkpoint (mint-ck {:store store})
+          behind (constantly (- t0 (inc cfg/checkpoint-clock-skew-ms)))
+          result (resume-ck checkpoint :store store :nonces nonces :clock behind)]
+      (t/is (= :moca.checkpoint/REJECTED (:outcome result)))
+      (t/is (= :clock-skew (:reason result))
+            "reported as clock skew, not expiry: the approval has not expired")
+      (t/is (= :moca.checkpoint/PENDING (:status (ck/fetch store (:id checkpoint))))
+            "a skewed verifier must not expire somebody else's valid approval"))))
+
+(t/deftest t19-skew-at-the-tolerance-still-verifies
+  (t/testing "T19/CK-7: at the tolerance the checkpoint verifies"
+    (let [{:keys [store nonces]} (stores)
+          at-tolerance (constantly (- t0 cfg/checkpoint-clock-skew-ms))
+          result (resume-ck (mint-ck {:store store}) :store store :nonces nonces
+                            :clock at-tolerance)]
+      (t/is (= :moca.checkpoint/CONSUMED (:outcome result))))))
+
+(t/deftest ck-7-a-supplied-instant-cannot-decide-expiry
+  (t/testing "CK-7: :now is not an option of the verification path"
+    (let [{:keys [store]} (stores)
+          checkpoint (mint-ck {:store store} :ttl-ms 1000)
+          later (+ t0 (* 10 cfg/checkpoint-ttl-ms))]
+      (t/is (= :ok (:status (ck/verify checkpoint :secret secret :skew-ms 0
+                                       :clock (constantly t0) :now later)))
+            "a caller naming a future instant cannot expire it")
+      (t/is (= :expired (:reason (ck/verify checkpoint :secret secret :skew-ms 0
+                                            :clock (constantly later) :now t0)))
+            "nor naming a past one keep it alive"))))
 
 ;; ---- CK-3 / ID-1: principal binding ----
 

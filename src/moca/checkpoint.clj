@@ -82,7 +82,16 @@
   (and (some? ck)
        (constant-time= (sign secret ck) (:signature ck))))
 
-;; ---- Expiry (CK-7, CK-8) ----
+;; ---- Trusted clock and expiry (CK-7, CK-8) ----
+
+(defn- clock-now
+  "The instant the harness believes it is (§CK-7).
+
+   A clock is configuration (`:clock`, a fn returning epoch ms), never call data.
+   A caller that can name the current time can extend an approval's life or
+   expire somebody else's, so `verify` and `resume` take a clock, not an instant."
+  [clock]
+  ((or clock #(System/currentTimeMillis))))
 
 (defn expired?
   "True when the trusted clock has passed the absolute `expires-at` (§CK-8),
@@ -92,13 +101,31 @@
         skew (or skew-ms 0)]
     (and (number? exp) (> now (+ exp skew)))))
 
+(defn clock-skew-exceeded?
+  "True when the verifying clock lags the minting clock by more than `skew-ms`
+   (§CK-7).
+
+   This is the direction that silently passes today: a verifier whose clock is
+   *behind* the minting replica sees a checkpoint that has not started yet, and
+   `expired?` dutifully answers \"not expired\" — so an approval minted with a
+   ten-minute life is honoured hours later.
+
+   The opposite direction is not detectable from the checkpoint alone: a verifier
+   running ahead sees a checkpoint that merely looks older. It also fails safe —
+   it expires sooner, never later — so only the lagging clock needs rejecting."
+  [ck now & {:keys [skew-ms]}]
+  (let [created (:created-at ck)
+        skew (or skew-ms 0)]
+    (and (number? created) (< now (- created skew)))))
+
 (defn executable?
   "True only for a pending, unexpired checkpoint: expired, denied, consumed,
    and revoked checkpoints are never executable (§CK-4)."
-  [ck now]
-  (and (some? ck)
-       (= pending-status (:status ck))
-       (not (expired? ck now))))
+  ([ck now] (executable? ck now {}))
+  ([ck now {:keys [skew-ms] :or {skew-ms cfg/checkpoint-clock-skew-ms}}]
+   (and (some? ck)
+        (= pending-status (:status ck))
+        (not (expired? ck now :skew-ms skew-ms)))))
 
 ;; ---- Nonce store (CK-2) ----
 
@@ -230,7 +257,7 @@
    Returns the signed checkpoint with an absolute `:expires-at` (CK-8)."
   [& {:keys [secret store clock run-id principal tenant pending-call
              context-hash policy-version pack-set-digest data-scope ttl-ms]}]
-  (let [now ((or clock #(System/currentTimeMillis)))
+  (let [now (clock-now clock)
         ck (types/checkpoint
             :id (str (java.util.UUID/randomUUID))
             :run-id run-id
@@ -255,60 +282,77 @@
 (defn verify
   "Verify a checkpoint before it is executed (§6.2).
 
-   Order matters: signature, then status, then expiry, then principal, then
-   nonce, then material change. Options: :secret is required; :principal,
-   :now, :nonce-store, :context-hash, :policy-version, :pack-set-digest,
-   :pending-call, and :data-scope are checked when supplied; :skew-ms is
-   passed to `expired?`.
+   Order matters: signature, then status, then clock, then expiry, then
+   principal, then nonce, then material change. Options: :secret is required;
+   :clock (a fn returning epoch ms, defaulting to the harness clock); :principal,
+   :nonce-store, :context-hash, :policy-version, :pack-set-digest,
+   :pending-call, and :data-scope are checked when supplied; :skew-ms defaults to
+   `cfg/checkpoint-clock-skew-ms`.
 
-   Returns {:status :ok} or {:status :rejected, :reason <kw>}."
-  [ck & {:keys [secret principal now nonce-store context-hash policy-version
+   Clock before expiry is deliberate: if the verifier cannot agree with the
+   minting replica about what time it is, its answer to \"has this expired?\" is
+   not an answer, and an approval minted in what it sees as the future must not
+   be honoured. The clock is a fn rather than an instant because a caller-supplied
+   `:now` would let a remote caller decide an approval's lifetime.
+
+   Returns {:status :ok} or {:status :rejected, :reason <kw>}. `:reason` is
+   `:clock-skew` — distinct from `:expired` — when the clocks disagree."
+  [ck & {:keys [secret principal clock nonce-store context-hash policy-version
                 pack-set-digest pending-call data-scope skew-ms]
-         :or {now (System/currentTimeMillis) skew-ms 0}}]
-  (cond
-    (nil? ck)
-    {:status :rejected :reason :unknown-checkpoint}
+         :or {skew-ms cfg/checkpoint-clock-skew-ms}}]
+  (let [now (clock-now clock)]
+    (cond
+      (nil? ck)
+      {:status :rejected :reason :unknown-checkpoint}
 
-    (not (verify-signature secret ck))
-    {:status :rejected :reason :tampered}
+      (not (verify-signature secret ck))
+      {:status :rejected :reason :tampered}
 
-    (not= pending-status (:status ck))
-    {:status :rejected
-     :reason (if (= :moca.checkpoint/CONSUMED (:status ck)) :replay :not-pending)}
+      (not= pending-status (:status ck))
+      {:status :rejected
+       :reason (if (= :moca.checkpoint/CONSUMED (:status ck)) :replay :not-pending)}
 
-    (expired? ck now :skew-ms skew-ms)
-    {:status :rejected :reason :expired}
+      (clock-skew-exceeded? ck now :skew-ms skew-ms)
+      {:status :rejected :reason :clock-skew}
 
-    (and (some? principal) (not= principal (:principal ck)))
-    {:status :rejected :reason :unauthorized-principal}
+      (expired? ck now :skew-ms skew-ms)
+      {:status :rejected :reason :expired}
 
-    (and (some? nonce-store) (spent? nonce-store (:nonce ck)))
-    {:status :rejected :reason :replay}
+      (and (some? principal) (not= principal (:principal ck)))
+      {:status :rejected :reason :unauthorized-principal}
 
-    (and (some? pending-call) (not= (:pending-call-hash ck) (call-hash pending-call)))
-    {:status :rejected :reason :material-change}
+      (and (some? nonce-store) (spent? nonce-store (:nonce ck)))
+      {:status :rejected :reason :replay}
 
-    (and (some? data-scope) (not= (:data-scope ck) data-scope))
-    {:status :rejected :reason :material-change}
+      (and (some? pending-call) (not= (:pending-call-hash ck) (call-hash pending-call)))
+      {:status :rejected :reason :material-change}
 
-    (and (some? context-hash) (not= (:context-hash ck) context-hash))
-    {:status :rejected :reason :material-change}
+      (and (some? data-scope) (not= (:data-scope ck) data-scope))
+      {:status :rejected :reason :material-change}
 
-    (and (some? policy-version) (not= (:policy-version ck) policy-version))
-    {:status :rejected :reason :material-change}
+      (and (some? context-hash) (not= (:context-hash ck) context-hash))
+      {:status :rejected :reason :material-change}
 
-    (and (some? pack-set-digest) (not= (:pack-set-digest ck) pack-set-digest))
-    {:status :rejected :reason :material-change}
+      (and (some? policy-version) (not= (:policy-version ck) policy-version))
+      {:status :rejected :reason :material-change}
 
-    :else
-    {:status :ok}))
+      (and (some? pack-set-digest) (not= (:pack-set-digest ck) pack-set-digest))
+      {:status :rejected :reason :material-change}
+
+      :else
+      {:status :ok})))
 
 (def ^:private status-on-reject
   "How a rejected resume is reflected in the store. Only the two cases where
    the durable state genuinely differs are recorded: an expired checkpoint is
    expired, and a material change revokes the approval. A tampered, replayed,
    or unauthorized resume writes nothing -- the input is untrusted, so it must
-   not be able to mutate (or revoke) a valid approval."
+   not be able to mutate (or revoke) a valid approval.
+
+   `:clock-skew` is deliberately absent too, for the opposite reason: the
+   checkpoint is presumably fine and the *verifier* is the thing that disagrees.
+   Expiring a valid approval because one replica's clock drifted would turn a
+   fleet problem into a policy decision."
   {:expired :moca.checkpoint/EXPIRED
    :material-change :moca.checkpoint/REVOKED})
 
@@ -327,18 +371,20 @@
      :moca.checkpoint/REJECTED  verification failed (:reason says why)
 
    Options: :ck (or :checkpoint-id), :secret, :store, :nonce-store (required),
-   :principal, :now, :decision (:approve | :deny), :reauthorize (a fn of the
-   pending call that re-runs [G]+[P]+[C]), and the material-change values
-   :pending-call, :context-hash, :policy-version, :pack-set-digest,
-   :data-scope.
+   :principal, :clock (a fn returning epoch ms; the harness clock by default),
+   :decision (:approve | :deny), :reauthorize (a fn of the pending call that
+   re-runs [G]+[P]+[C]), and the material-change values :pending-call,
+   :context-hash, :policy-version, :pack-set-digest, :data-scope. `:skew-ms`
+   defaults to `cfg/checkpoint-clock-skew-ms`.
 
    §6.2 step 1 loads the checkpoint, so the *stored* copy is authoritative: a
    stale copy must not resume a checkpoint the store has already denied,
    expired, or consumed. A presented copy that differs from the stored one in
    any bound field is rejected as tampered."
-  [& {:keys [ck checkpoint-id secret store nonce-store principal now decision
+  [& {:keys [ck checkpoint-id secret store nonce-store principal clock decision
              reauthorize pending-call context-hash policy-version
-             pack-set-digest data-scope skew-ms]}]
+             pack-set-digest data-scope skew-ms]
+      :or {skew-ms cfg/checkpoint-clock-skew-ms}}]
   (when-not nonce-store
     ;; Failing closed beats silently allowing a replayable approval.
     (throw (ex-info "resume requires a nonce store (§CK-2)"
@@ -351,11 +397,13 @@
         presented-altered? (and (some? ck) (some? stored)
                                 (not= (select-keys ck signed-field-keys)
                                       (select-keys stored signed-field-keys)))
-        now (or now (System/currentTimeMillis))
+        ;; One instant for the whole resume: verification, the clock-skew
+        ;; check and the expiry decision must not straddle a boundary.
+        clock (or clock #(System/currentTimeMillis))
         {verification :status reason :reason}
         (if presented-altered?
           {:status :rejected :reason :tampered}
-          (verify stored :secret secret :principal principal :now now
+          (verify stored :secret secret :principal principal :clock clock
                   :nonce-store nonce-store
                   :context-hash context-hash :policy-version policy-version
                   :pack-set-digest pack-set-digest :pending-call pending-call
