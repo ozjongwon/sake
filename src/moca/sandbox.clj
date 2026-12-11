@@ -23,6 +23,39 @@
         (do (.write out buf 0 n)
             (recur (.read is buf)))))))
 
+(defn- stream-drainer
+  "An unstarted Thread that reads `is` to EOF and delivers the text to `drained`.
+
+   Draining on a thread is required, not a convenience: a process writing more
+   than one pipe buffer would block forever while the caller waits for exit.
+
+   Daemon, because otherwise the thread outlives the run it belongs to.
+   `future` would be shorter, but its pool threads are non-daemon and keep the
+   JVM alive for a 60 s idle keep-alive after the work is finished — one
+   sandboxed call then holds the process open long after the assertions passed
+   (#67). A Throwable is delivered rather than thrown on a thread nobody joins."
+  [^java.io.InputStream is drained]
+  (doto (Thread. ^Runnable (fn []
+                             (deliver drained
+                                      (try (read-stream is)
+                                           (catch Throwable t t))))
+                 "moca-sandbox-stream-drainer")
+    (.setDaemon true)))
+
+(defn- drain-async
+  "Start draining `is` on a daemon thread; returns a promise of its contents."
+  [^java.io.InputStream is]
+  (let [drained (promise)]
+    (.start (stream-drainer is drained))
+    drained))
+
+(defn- drained-text
+  "Contents of a drain started by `drain-async`, rethrowing a read failure so the
+   caller reports an error rather than returning a truncated result."
+  [drained]
+  (let [v @drained]
+    (if (instance? Throwable v) (throw v) v)))
+
 ;; ---- bwrap implementation ----
 
 (defn bwrap-sandbox
@@ -70,20 +103,23 @@
   (let [cmdline (bwrap-cmd sandbox cmd args)
         p       (java.lang.ProcessBuilder. cmdline)
         process (.start p)
-        stdout  (future (read-stream (.getInputStream process)))
-        stderr  (future (read-stream (.getErrorStream process)))
+        stdout  (drain-async (.getInputStream process))
+        stderr  (drain-async (.getErrorStream process))
         timed-out? (atom false)]
     (try
       (let [finished? (.waitFor process timeout-ms java.util.concurrent.TimeUnit/MILLISECONDS)]
         (if finished?
           {:exit-code (.exitValue process)
-           :stdout @stdout
-           :stderr @stderr
+           :stdout (drained-text stdout)
+           :stderr (drained-text stderr)
            :timed-out? @timed-out?}
           (do
             (.destroyForcibly process)
             (reset! timed-out? true)
-            {:exit-code -1 :stdout @stdout :stderr @stderr :timed-out? true})))
+            {:exit-code -1
+             :stdout (drained-text stdout)
+             :stderr (drained-text stderr)
+             :timed-out? true})))
       (catch Throwable t
         {:exit-code -1 :stdout "" :stderr (str t) :timed-out? true}))))
 

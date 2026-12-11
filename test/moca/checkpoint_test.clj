@@ -1,12 +1,43 @@
 (ns moca.checkpoint-test
   (:require [clojure.java.io :as io]
             [clojure.test :as t]
-            [moca.checkpoint :as ck]))
+            [moca.checkpoint :as ck])
+  (:import (java.util.concurrent CountDownLatch)))
 
 ;; ---- Fixtures ----
 
 (def ^:private secret "test-server-side-hmac-key")
 (def ^:private t0 1700000000000)
+
+(defn- concurrent-calls
+  "Call `f` `n` times, releasing every thread at the same moment, and return the
+   results in call order.
+
+   Daemon threads, not `future`: `future`'s pool threads are non-daemon with a
+   60 s idle keep-alive, so this one test kept the JVM alive for a minute after
+   the assertions had passed — the same linger #67 fixed in `moca.sandbox`. The
+   latch is what makes the calls actually contend; a plain thread start would
+   often finish one before the next began, and CK-2's single-use nonce would
+   look race-free without being exercised."
+  [n f]
+  (let [release (CountDownLatch. 1)
+        results (mapv (fn [_]
+                        (let [out (promise)]
+                          (.start
+                           (doto (Thread. ^Runnable (fn []
+                                                      (.await release)
+                                                      (deliver out
+                                                               (try (f)
+                                                                    (catch Throwable e e))))
+                                          "moca-checkpoint-test-racer")
+                             (.setDaemon true)))
+                          out))
+                      (range n))]
+    (.countDown release)
+    (mapv (fn [out]
+            (let [v @out]
+              (if (instance? Throwable v) (throw v) v)))
+          results)))
 
 (defn- tmp-dir []
   (let [d (io/file (System/getProperty "java.io.tmpdir")
@@ -135,9 +166,9 @@
   (t/testing "CK-2: concurrent resumes of one checkpoint cannot both execute"
     (let [{:keys [store nonces]} (stores)
           checkpoint (mint-ck {:store store})
-          results (->> (range 8)
-                       (mapv (fn [_] (future (resume-ck checkpoint :store store :nonces nonces))))
-                       (mapv deref))
+          results (concurrent-calls
+                   8
+                   #(resume-ck checkpoint :store store :nonces nonces))
           outcomes (map :outcome results)]
       (t/is (= 1 (count (filter #{:moca.checkpoint/CONSUMED} outcomes))))
       (t/is (= 7 (count (filter #{:moca.checkpoint/REJECTED} outcomes)))))))
