@@ -18,9 +18,19 @@
 
 ;; ---- Call-ID ledger (§CL-9) ----
 
+(def max-call-id-chars
+  "The width `CL-9` enforces on a call id: at most this many characters.
+
+   64 is the protocol limit, not an arbitrary number, so it is named here and
+   the pattern below is derived from it — the two halves cannot drift apart. An
+   id longer than this is rejected as malformed; it is never truncated, since a
+   truncated id would silently alias another call."
+  64)
+
 (def ^:private id-pattern
-  "Allowed call-id shape: alphanumeric start, then alphanumeric or ._:-"
-  #"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+  "Allowed call-id shape: alphanumeric start, then alphanumeric or ._:-, and
+   no longer than `max-call-id-chars` in total."
+  (re-pattern (str "[A-Za-z0-9][A-Za-z0-9._:-]{0," (dec max-call-id-chars) "}")))
 
 (defn new-ledger
   "A fresh per-run call ledger: ids already seen and the next expected call

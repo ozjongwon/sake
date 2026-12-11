@@ -63,12 +63,30 @@
 
 (t/deftest t29-malformed-call-id-is-rejected
   (t/testing "T29: a malformed call id is rejected and nothing executes"
-    (doseq [bad-id [nil "" "  " "has space" (str "x" (apply str (repeat 100 "y")))]]
+    (doseq [bad-id [nil ""
+                    "  "
+                    "has space"
+                    ;; One character over the CL-9 width, derived so the limit
+                    ;; lives in `moca.dispatcher/max-call-id-chars` alone.
+                    (apply str (repeat (inc d/max-call-id-chars) "y"))]]
       (let [order (atom [])
             result (d/dispatch (assoc call :id bad-id) [] (rs) (pipeline :order order))]
         (t/is (= :moca.dispatch/REJECTED (:outcome result)) (pr-str bad-id))
         (t/is (= :malformed (:reason result)))
         (t/is (empty? @order) "no stage ran")))))
+
+(t/deftest t29-call-id-length-limit-is-exact
+  (t/testing "T29/CL-9: an id of max-call-id-chars is accepted, one more is not"
+    (let [at-limit (apply str (repeat d/max-call-id-chars "a"))
+          one-over (apply str (repeat (inc d/max-call-id-chars) "a"))
+          accepted (d/dispatch (assoc call :id at-limit) [] (rs) (pipeline))
+          rejected (d/dispatch (assoc call :id one-over) [] (rs) (pipeline))]
+      (t/is (= d/max-call-id-chars (count at-limit))
+            "precondition: the accepted id is exactly the declared width")
+      (t/is (= :moca.dispatch/EXECUTED (:outcome accepted)))
+      (t/is (= :moca.dispatch/REJECTED (:outcome rejected)))
+      (t/is (= :malformed (:reason rejected))
+            "too long is malformed, not truncated to a valid id"))))
 
 (t/deftest t29-duplicate-call-id-is-rejected
   (t/testing "T29: a repeated call id is rejected and nothing executes"
