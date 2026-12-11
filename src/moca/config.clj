@@ -54,3 +54,10 @@
   "Maximum tolerated clock skew between mint and verify (§CK-7)."
   30000)
 
+;; ---- Hooks and pack code (EV-1, EV-5, DP-9) ----
+
+(def interceptor-timeout-ms
+  "Time budget for one pre_tool_use interceptor (§EV-1: time-limited). A
+   security-category interceptor that exceeds it fails closed."
+  250)
+
