@@ -22,16 +22,23 @@
              (cm/serialize-request ctx2)))))
 
 (t/deftest cx-3-fixed-tool-definition-order
-  (let [ctx (cm/build-context {:run-id "run-1"
-                               :items []
-                               :fixed-tooling [{:name :read-file}
-                                               {:name :write-file}
-                                               {:name :bash}]})]
-    (let [serialized (cm/serialize-request ctx)]
-      (t/is (< (.indexOf serialized ":read-file")
-               (.indexOf serialized ":write-file")))
-      (t/is (< (.indexOf serialized ":write-file")
-               (.indexOf serialized ":bash"))))))
+  (let [ctx        (cm/build-context {:run-id "run-1"
+                                      :items []
+                                      :fixed-tooling [{:name :read-file}
+                                                      {:name :write-file}
+                                                      {:name :bash}]})
+        serialized (cm/serialize-request ctx)
+        read-idx   (.indexOf serialized ":read-file")
+        write-idx  (.indexOf serialized ":write-file")
+        bash-idx   (.indexOf serialized ":bash")]
+    ;; Guard first: a missing definition yields -1, which would satisfy the
+    ;; ordering check by accident.
+    (t/is (every? #(<= 0 %) [read-idx write-idx bash-idx])
+          (str "missing tool definition: read=" read-idx
+               " write=" write-idx " bash=" bash-idx))
+    (t/is (< read-idx write-idx bash-idx)
+          (str "tool definitions out of order: read=" read-idx
+               " write=" write-idx " bash=" bash-idx))))
 
 (t/deftest cx-3-no-volatile-values-in-prefix
   (let [item  {:role :user :content "hello"
