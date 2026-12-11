@@ -13,12 +13,15 @@
 
 (defn build-context
   "Build an immutable context map from run state and items.
-   Does not mutate input items (CX-3)."
+   Copies the caller's collections so the result is a snapshot, not a view:
+   a mutable list or map the caller keeps holding cannot change the context
+   under us (CX-3). Items are kept verbatim — normalizing content here would
+   rewrite earlier turns outside compaction."
   [ctx-args]
   (let [run-id        (:run-id ctx-args)
         items         (vec (:items ctx-args []))
         fixed-tooling (vec (:fixed-tooling ctx-args []))
-        tail-state    (:tail-state ctx-args {})]
+        tail-state    (into {} (:tail-state ctx-args {}))]
     {:run-id run-id
      :items items
      :fixed-tooling fixed-tooling

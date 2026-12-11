@@ -99,32 +99,30 @@
                (serialize-with-tail {:clock "2025-06-30T23:59:59"
                                      :budget-remaining 12}))))))
 
-(t/deftest cx-3-no-in-place-mutation-except-compaction
-  (t/testing "CX-3: building a request never rewrites earlier turns"
-    (let [original-item {:role :user
-                         :content "hello"
-                         :trust :moca.trust/USER
-                         :taint-sources #{:src-1}
-                         :provenance {:source-type :user}
-                         :sensitivity :moca.sensitivity/INTERNAL}
-          input-items [original-item]
-          ctx1 (cm/build-context {:run-id "run-1"
-                                  :items input-items
-                                  :fixed-tooling []})
-          ctx2 (cm/build-context {:run-id "run-1"
-                                  :items (conj (:items ctx1)
-                                               {:role :assistant :content "hi"})
-                                  :fixed-tooling []})]
-      ;; The built context keeps the item verbatim: no field dropped, no content
-      ;; coerced. Compaction is the only place allowed to rewrite a turn.
-      (t/is (= [original-item] (:items ctx1)))
-      (t/is (= original-item (first (:items ctx1)))
-            "provenance, taint, and sensitivity survive the build")
-      ;; The caller's collection is not modified.
-      (t/is (= [original-item] input-items))
-      ;; Adding a turn to a new context leaves the earlier context untouched.
-      (t/is (= 1 (count (:items ctx1))))
-      (t/is (= 2 (count (:items ctx2)))))))
+(t/deftest cx-3-build-context-is-a-snapshot
+  (t/testing "CX-3: the built context is a snapshot, not a view of caller state"
+    (let [original {:role :user
+                    :content "hello"
+                    :trust :moca.trust/USER
+                    :taint-sources #{:src-1}
+                    :provenance {:source-type :user}
+                    :sensitivity :moca.sensitivity/INTERNAL}
+          ;; Mutable collections the caller still holds. In Clojure the only
+          ;; way a build can "change under us" is by aliasing one of these.
+          caller-items (java.util.ArrayList. [original])
+          caller-tail  (doto (java.util.HashMap.) (.put "iteration" 1))
+          ctx (cm/build-context {:run-id "run-1"
+                                 :items caller-items
+                                 :fixed-tooling []
+                                 :tail-state caller-tail})]
+      ;; Verbatim: no normalization, coercion, reordering, or dropped fields.
+      (t/is (= [original] (:items ctx)))
+      ;; Snapshot: mutating the caller's collections afterwards must not reach
+      ;; into the context. Without the copy in build-context these fail.
+      (.add caller-items {:role :assistant :content "hi"})
+      (.put caller-tail "iteration" 2)
+      (t/is (= [original] (:items ctx)))
+      (t/is (= 1 (get (:tail-state ctx) "iteration"))))))
 
 ;; ---- CX-4: Tail injection ----
 
