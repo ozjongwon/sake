@@ -23,9 +23,7 @@
             [moca.types :as types])
   (:import (java.io File FileOutputStream)
            (java.nio.file CopyOption Files StandardCopyOption)
-           (java.security SecureRandom)
-           (javax.crypto Mac)
-           (javax.crypto.spec SecretKeySpec)))
+           (java.security SecureRandom)))
 
 ;; ---- Statuses (CK-4) ----
 
@@ -62,20 +60,13 @@
 (defn- hex [^bytes bs]
   (str/join (map #(format "%02x" (bit-and 0xff %)) bs)))
 
-(defn- secret-bytes [secret]
-  (if (string? secret)
-    (.getBytes ^String secret "UTF-8")
-    secret))
-
 (defn sign
   "HMAC-SHA256 over the canonical bound fields, keyed by a server-side secret
    that is never stored with the checkpoint (§CK-2)."
   [secret ck]
-  (let [mac (Mac/getInstance "HmacSHA256")]
-    (.init mac (SecretKeySpec. (secret-bytes secret) "HmacSHA256"))
-    (hex (.doFinal mac (.getBytes (pr-str (digest/canonical
-                                           (select-keys ck signed-field-keys)))
-                                  "UTF-8")))))
+  (digest/hmac-sha256-hex
+   secret
+   (pr-str (digest/canonical (select-keys ck signed-field-keys)))))
 
 (defn- constant-time=
   "Compare two strings without leaking length/prefix information through

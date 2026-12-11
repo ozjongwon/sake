@@ -1,9 +1,15 @@
 (ns moca.pack-registry
-  "Pack registry for Domain Packs (§DP-1–DP-6).
-   Manages pack loading, manifest validation, tool namespacing/collision
-   rejection, deterministic narrow-only policy merge, risk-label enforcement,
-   and the allowed-tools narrowing stack."
+  "Pack registry for Domain Packs (§DP-1–DP-8, §TL-4).
+
+   Manages pack loading, manifest validation and verification (digest, internal
+   signature, kernel API range), tool namespacing/collision rejection,
+   deterministic narrow-only policy merge, risk-label enforcement, the
+   allowed-tools narrowing stack, and per-run pinning with a pack-set digest
+   that checkpoints bind to."
   (:require [clojure.set :as set]
+            [clojure.string :as str]
+            [moca.audit :as audit]
+            [moca.digest :as digest]
             [moca.types :as types]))
 
 ;; ---- Allowed extension points (DP-1) ----
@@ -13,27 +19,39 @@
 
 ;; ---- Pack data model ----
 
+(declare digest-string)
+
 (defn make-pack
   "Build a Domain Pack manifest (§DP-8, §12.2).
    id: pack identifier; version: semantic version; kernel_api: API range;
    extensions: subset of allowed-extension-points; capability-requests:
    egress hosts and secret scopes requested; digest: manifest digest;
-   tools: list of tool declarations."
-  [& {:keys [id version kernel_api extensions capability-requests digest tools]
+   tools: list of tool declarations.
+
+   The digest is computed from the declarative content unless supplied, so a
+   manifest built here verifies by construction; any later edit to its fields
+   breaks `verify-digest`, which is the point."
+  [& {:keys [id version kernel_api extensions capability-requests digest tools
+             signature policy]
       :or {id nil
            version nil
-           kernel_api nil
+           ;; A pack built by this kernel's builder declares compatibility with
+           ;; it by default; a raw manifest with no range still fails closed.
+           kernel_api ">=5.0 <6"
            extensions #{}
            capability-requests #{}
            digest nil
            tools []}}]
-  {:id id
-   :version version
-   :kernel_api kernel_api
-   :extensions extensions
-   :capability-requests capability-requests
-   :digest digest
-   :tools (vec tools)})
+  (let [manifest {:id id
+                  :version version
+                  :kernel_api kernel_api
+                  :extensions extensions
+                  :capability-requests capability-requests
+                  :tools (vec tools)}
+        manifest (cond-> manifest
+                   (some? policy) (assoc :policy policy)
+                   (some? signature) (assoc :signature signature))]
+    (assoc manifest :digest (or digest (digest-string manifest)))))
 
 ;; ---- Tool declaration ----
 
@@ -79,28 +97,239 @@
                       {:extensions extensions}))))
   manifest)
 
+;; ---- Manifest integrity (DP-8) ----
+
+(def kernel-api-version
+  "This kernel's pack API version. Packs declare the range they accept."
+  "5.0")
+
+(defn- parse-version
+  "Numeric components of a dotted version, or nil when it is not numeric."
+  [v]
+  (let [parts (str/split (str v) #"\.")]
+    (when (every? #(re-matches #"\d+" %) parts)
+      (mapv parse-long parts))))
+
+(defn compare-versions
+  "Compare two dotted versions. Throws on a non-numeric version: ordering an
+   unparseable version is a configuration error, not something to guess.
+
+   Both are zero-padded to the same length first: Clojure compares vectors by
+   count before elements, so [5 0] vs [6] would otherwise report 5.0 > 6."
+  [a b]
+  (let [pa (parse-version a) pb (parse-version b)]
+    (when-not (and pa pb)
+      (throw (ex-info (str "Unparseable version: " (pr-str {:a a :b b}))
+                      {:type :invalid-version :a a :b b})))
+    (let [n (max (count pa) (count pb))
+          pad (fn [p] (into p (repeat (- n (count p)) 0)))]
+      (compare (pad pa) (pad pb)))))
+
+(def ^:private constraint-pattern #"^(>=|<=|>|<|=)\s*(\d+(?:\.\d+)*)$")
+
+(defn- constraint-holds? [constraint version]
+  (let [[_ op wanted] (re-matches constraint-pattern (str/trim (str constraint)))]
+    (when-not op
+      (throw (ex-info (str "Invalid kernel API constraint: " (pr-str constraint))
+                      {:type :invalid-api-range :constraint constraint})))
+    (let [c (compare-versions version wanted)]
+      (case op
+        ">=" (not (neg? c))
+        "<=" (not (pos? c))
+        ">" (pos? c)
+        "<" (neg? c)
+        "=" (zero? c)))))
+
+(defn satisfies-kernel-api?
+  "True when `kernel-version` satisfies the pack's declared range (§DP-8),
+   e.g. \">=5.0 <6\". A missing or unparseable range is incompatible: fail
+   closed rather than loading a pack whose API we cannot confirm."
+  ([range-expr] (satisfies-kernel-api? range-expr kernel-api-version))
+  ([range-expr kernel-version]
+   (and (string? range-expr)
+        (not (str/blank? range-expr))
+        (try
+          (every? #(constraint-holds? % kernel-version)
+                  (str/split (str/trim range-expr) #"\s+"))
+          (catch clojure.lang.ExceptionInfo _ false)))))
+
+(defn- digestible-tool
+  "A tool declaration without its implementation closures: the digest covers
+   what the manifest *declares*, not object identity."
+  [tool]
+  (-> tool
+      (dissoc :execute-fn :validate-fn :canonicalize-fn)
+      (update :scopes set)))
+
+(defn manifest-digest
+  "Content digest of the declarative part of a manifest (§DP-8)."
+  [manifest]
+  (digest/digest (-> manifest
+                     (dissoc :digest :signature)
+                     (update :tools #(mapv digestible-tool %)))))
+
+(defn digest-string
+  "The `sha256:<hex>` form a manifest declares."
+  [manifest]
+  (str "sha256:" (manifest-digest manifest)))
+
+(defn verify-digest
+  "Verify a manifest's declared digest matches its content (§DP-8).
+   Returns the manifest, or throws ex-info `:type :digest-mismatch`."
+  [manifest]
+  (let [declared (:digest manifest)]
+    (when (nil? declared)
+      (throw (ex-info "Pack manifest declares no digest"
+                      {:type :missing-digest :pack-id (:id manifest)})))
+    (when-not (= declared (digest-string manifest))
+      (throw (ex-info "Pack manifest digest does not match its content"
+                      {:type :digest-mismatch
+                       :pack-id (:id manifest)
+                       :declared declared
+                       :actual (digest-string manifest)})))
+    manifest))
+
+(defn sign-manifest
+  "Sign a manifest with the deployment's internal key (G7: internal-only
+   signing in Stage 3)."
+  [manifest secret]
+  (assoc manifest :signature
+         (digest/hmac-sha256-hex secret (digest-string manifest))))
+
+(defn verify-manifest-signature
+  "Verify an internal manifest signature when one is present. Returns the
+   manifest, or throws ex-info `:type :signature-mismatch`."
+  [manifest secret]
+  (when-let [signature (:signature manifest)]
+    (let [expected (digest/hmac-sha256-hex secret (digest-string manifest))]
+      (when-not (= signature expected)
+        (throw (ex-info "Pack manifest signature does not verify"
+                        {:type :signature-mismatch :pack-id (:id manifest)})))))
+  manifest)
+
+;; ---- Capability grants (DP-4) ----
+
+(defn requested-capabilities
+  "The capabilities a pack asks for. Accepts the manifest's map form
+   ({:egress [...] :secret-scopes [...]}) or a flat collection."
+  [pack]
+  (let [requests (:capability-requests pack)]
+    (cond
+      (map? requests) (into #{} (mapcat val requests))
+      (coll? requests) (set requests)
+      :else #{})))
+
+(defn grant
+  "Capabilities granted to a pack: deployment grants ∩ pack requests (§DP-4).
+
+   A pack asks; the deployment decides. Intersecting means a pack can never
+   obtain a capability it did not request, and cannot widen a grant."
+  [pack deployment-grants]
+  (set/intersection (requested-capabilities pack) (set deployment-grants)))
+
+;; ---- Version pinning and the pack-set digest (DP-8) ----
+
+(defn pack-set-digest
+  "Deterministic digest over the active pack set: sorted (id, version, digest).
+   Checkpoints bind to this, so a change to a governing pack invalidates an
+   approval (§CK-3, §DP-8)."
+  [packs]
+  (digest/digest (vec (sort-by first (map (juxt :id :version :digest) packs)))))
+
+(defn policy-version
+  "The policy version checkpoints bind to: the kernel policy version folded
+   together with the active pack-set digest (§DP-8)."
+  [kernel-policy-version packs]
+  (digest/digest {:kernel kernel-policy-version
+                  :packs (pack-set-digest packs)}))
+
 ;; ---- Registry ----
 
 (defn make-registry
   "Create an empty pack registry."
   []
   {:packs (atom [])
-   :loaded-tool-names (atom #{})})
+   :loaded-tool-names (atom #{})
+   :frozen? (atom false)})
+
+(defn frozen?
+  "True once the pack set has been pinned for the run (§DP-8)."
+  [registry]
+  @(:frozen? registry))
+
+(defn freeze!
+  "Pin the loaded pack set for the run (§DP-8). Loading afterwards throws: the
+   set a run started with is the set it ends with."
+  [registry]
+  (reset! (:frozen? registry) true)
+  registry)
+
+(defn- loaded-pack [registry pack-id]
+  (first (filter #(= pack-id (:id %)) @(:packs registry))))
+
+(defn- audit-load!
+  "Record a pack load (§TL-4, §OB-5). Fails closed: a pack whose registration
+   cannot be audited is not loaded."
+  [registry pack opts]
+  (if-let [auditor (:auditor opts)]
+    (let [result (audit/guarded
+                  auditor
+                  (audit/record :event-type :moca.event/PACK_LOADED
+                                :principal (:principal opts)
+                                :details {:pack-id (:id pack)
+                                          :version (:version pack)
+                                          :digest (:digest pack)
+                                          :kernel-api (:kernel_api pack)})
+                  (fn [] registry))]
+      (if (:blocked? result)
+        (throw (ex-info "Pack load could not be audited"
+                        {:type :audit-write-failed :pack-id (:id pack)}))
+        registry))
+    registry))
 
 (defn load!
-  "Load a pack into the registry (§DP-4). Validates manifest, checks for
-   tool name collisions across packs. Throws ex-info on collision or
-   invalid manifest."
-  [registry pack]
-  (validate-manifest pack)
+  "Load a pack into the registry, refusing anything unverifiable (§DP-8).
 
+   Refuses on: a frozen registry, an invalid manifest (§DP-1), a missing or
+   mismatched digest, a bad internal signature, an incompatible kernel API
+   range, a version regression, and a tool-name collision. Every successful
+   load is audited when an `:auditor` is supplied (§TL-4).
+
+   Options: :auditor, :secret (internal signing key), :grants (deployment
+   capability grants), :kernel-version."
+  [registry pack & {:keys [auditor secret kernel-version principal]}]
+  (when (frozen? registry)
+    (throw (ex-info "Pack set is pinned for this run" {:type :pack-set-frozen})))
+  (validate-manifest pack)
+  (verify-digest pack)
+  (when secret
+    (verify-manifest-signature pack secret))
+  (when-not (satisfies-kernel-api? (:kernel_api pack)
+                                   (or kernel-version kernel-api-version))
+    (throw (ex-info (str "Pack " (:id pack) " requires kernel API "
+                         (pr-str (:kernel_api pack))
+                         ", kernel is " (or kernel-version kernel-api-version))
+                    {:type :kernel-api-incompatible
+                     :pack-id (:id pack)
+                     :required (:kernel_api pack)})))
+  ;; Collision first: a same-id re-registration is more usefully reported as a
+  ;; collision than as a version regression, and §DP-4 names collisions.
   (let [tool-names (map #(namespaced-tool-name pack (:name %)) (:tools pack))
         collision (set/intersection @(:loaded-tool-names registry)
                                     (set tool-names))]
     (when (seq collision)
       (throw (ex-info (str "Tool name collision: " (pr-str collision))
-                      {:collision collision})))
-
+                      {:collision collision}))))
+  (when-let [existing (loaded-pack registry (:id pack))]
+    (when-not (pos? (compare-versions (:version pack) (:version existing)))
+      (throw (ex-info (str "Pack " (:id pack) " would regress from "
+                           (:version existing) " to " (:version pack))
+                      {:type :version-regression
+                       :pack-id (:id pack)
+                       :loaded (:version existing)
+                       :offered (:version pack)}))))
+  (let [tool-names (map #(namespaced-tool-name pack (:name %)) (:tools pack))]
+    (audit-load! registry pack {:auditor auditor :principal principal})
     (swap! (:packs registry) conj pack)
     (swap! (:loaded-tool-names registry) #(into % (set tool-names)))
     registry))
