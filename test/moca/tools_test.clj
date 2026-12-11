@@ -182,7 +182,21 @@
 ;; ---- OF-6: Redaction failure fails closed ----
 
 (t/deftest of-6-redaction-failure-fails-closed
-  (t/testing "normal execution succeeds (redaction failure handling tested structurally)"
+  (t/testing "redaction failure causes pipeline to fail closed"
+    (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
+                                :scopes #{}:timeout-ms 1000
+                                :idempotency-support :none
+                                :execute-fn (fn [args] {:status :succeeded :content "hello"})
+                                :validate-fn (fn [args schema] args)
+                                :canonicalize-fn (fn [args] args))]
+      (with-redefs [moca.tools/redact-secrets
+                    (fn [content fields patterns]
+                      (throw (ex-info "redaction failed" {:reason :redaction-error})))]
+        (t/is (thrown? clojure.lang.ExceptionInfo
+                       (tools/execute-and-pipeline tool {:msg "test"})))))))
+
+(t/deftest of-6-normal-execution-succeeds
+  (t/testing "normal execution succeeds when redaction works"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
                                 :scopes #{}:timeout-ms 1000
                                 :idempotency-support :none
