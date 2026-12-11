@@ -151,18 +151,22 @@
                 :fixed-tooling []
                 :tail-state {:iteration (cm/harness-tail-entry 3)
                              :budget-remaining (cm/harness-tail-entry 500)
-                             ;; Provider output: invoke-provider labels it
-                             ;; UNTRUSTED unless the provider is harness-computed.
-                             :branch {:content "feature/x"
-                                      :trust :moca.trust/UNTRUSTED}}})
+                             ;; A policy-approved harness-computed provider:
+                             ;; invoke-provider sets :trust itself.
+                             :policy {:content "INTERNAL" :trust :moca.trust/TRUSTED}
+                             ;; Unlabelled provider-shaped content: the label is
+                             ;; missing, so it must not be upgraded (§DP-5).
+                             :branch {:content "feature/x"}}})
           serialized (cm/serialize-request ctx)
           tail (subs serialized (.indexOf serialized "--- Tail"))]
       (t/is (str/includes? tail ":iteration: 3 [TRUSTED]"))
       (t/is (str/includes? tail ":budget-remaining: 500 [TRUSTED]"))
-      (t/is (str/includes? tail ":branch: feature/x [UNTRUSTED]"))
+      (t/is (str/includes? tail ":policy: INTERNAL [TRUSTED]"))
+      (t/is (str/includes? tail ":branch: feature/x [UNTRUSTED]")
+            "an unlabelled value fails closed")
       (t/is (not (str/includes? tail ":branch: feature/x [TRUSTED]"))
             "external content must never render as trusted")
-      (t/is (= 2 (count (re-seq #"\[TRUSTED\]" tail)))))))
+      (t/is (= 3 (count (re-seq #"\[TRUSTED\]" tail)))))))
 
 (t/deftest cx-4-bare-tail-values-default-to-untrusted
   (t/testing "CX-4/DP-5: a value nobody labelled is data, not harness state"
