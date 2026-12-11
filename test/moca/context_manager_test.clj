@@ -141,7 +141,7 @@
     (t/is (re-find #"budget-remaining" serialized))
     (t/is (re-find #"iteration" serialized))
     (t/is (> (.indexOf serialized "budget-remaining")
-             (.indexOf serialized "hello"))))
+             (.indexOf serialized "hello")))))
 
 (t/deftest cx-4-harness-computed-tail-values-are-trusted
   (t/testing "CX-4/DP-5: only harness-tail-entry produces a TRUSTED tail value"
@@ -237,4 +237,4 @@
                                          :tail-state {}}))]
       (t/is (not (str/includes? serialized
                                 (apply str (repeat (inc cfg/max-external-content-chars) "x"))))
-            "content is truncated to the cap, asserted tightly")))))
+            "content is truncated to the cap, asserted tightly"))))
