@@ -18,35 +18,19 @@
    outside the log; pass the expected head hash to `verify-chain` for that."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [moca.digest :as digest])
   (:import (java.io File FileOutputStream OutputStreamWriter PrintWriter)
            (java.nio.file Files)
-           (java.nio.file.attribute PosixFilePermissions)
-           (java.security MessageDigest)))
+           (java.nio.file.attribute PosixFilePermissions)))
 
-;; ---- Canonical serialization and hashing ----
-
-(defn- canonical
-  "Deterministically order a value for hashing. Maps become key-sorted pairs so
-   equal values hash equal whatever their insertion order was."
-  [v]
-  (cond
-    (map? v) (mapv (fn [[k x]] [(pr-str k) (canonical x)])
-                   (sort-by (comp pr-str key) v))
-    (set? v) (vec (sort (map pr-str v)))
-    (sequential? v) (mapv canonical v)
-    :else v))
-
-(defn- sha256 [^String s]
-  (let [digest (.digest (MessageDigest/getInstance "SHA-256")
-                        (.getBytes s "UTF-8"))]
-    (str/join (map #(format "%02x" (bit-and 0xff %)) digest))))
+;; ---- Record hashing ----
 
 (defn record-hash
   "Content hash of an audit record, excluding the hash itself. The hash covers
    the predecessor link, so re-ordering or editing any record breaks the chain."
   [record]
-  (sha256 (pr-str (canonical (dissoc record :hash)))))
+  (digest/digest (dissoc record :hash)))
 
 ;; ---- Audit-critical event types (EV-3) ----
 

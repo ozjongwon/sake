@@ -43,3 +43,14 @@
 (def compaction-target-ratio
   "Target utilization ratio after compaction (§CX-5)."
   0.35)
+
+;; ---- Checkpoints (CK-1, CK-7, CK-8) ----
+
+(def checkpoint-ttl-ms
+  "Checkpoint lifetime. Resolved to an absolute `expires-at` at mint (§CK-8)."
+  600000)
+
+(def checkpoint-clock-skew-ms
+  "Maximum tolerated clock skew between mint and verify (§CK-7)."
+  30000)
+
