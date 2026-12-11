@@ -69,10 +69,28 @@
 
 ;; ---- Permission model ----
 
+(def external-sink-risks
+  "Risks that change state or reach outside the sandbox: PM-2's taint rule and
+   PM-3's Bypass limits apply to these."
+  #{:moca.tool/WRITE :moca.tool/DESTRUCTIVE :moca.tool/EXTERNAL_EFFECT})
+
+(defn tainted-flow?
+  "PM-2: untrusted data influences this call.
+
+   `taint-state` is what `flow_into` reports for the call: the set of tainted
+   sources reaching its arguments, or the `UNTRACEABLE` sentinel. Either means
+   tainted — an empty set is the only clean answer."
+  [taint-state]
+  (or (= taint-state :moca.trust/UNTRACEABLE)
+      (boolean (seq taint-state))))
+
 (defn authorize
-  "Permission decision (§PM-1, PM-2, PM-4).
+  "Permission decision (§PM-1, PM-2, PM-3, PM-4).
    Evaluates tool risk, target, data flow, sensitivity, and mode.
-   Returns a decision: :moca.decision/ALLOW, :ASK, or :DENY."
+   Returns a decision: :moca.decision/ALLOW, :ASK, or :DENY.
+
+   The taint rule is checked in *every* mode, Bypass included: PM-3 says Bypass
+   must not override the taint-based Ask for a sink."
   [risk mode call-args context-items
    & {:keys [side-effecting? hard-policy? taint-state sensitivity-level]
       :or {side-effecting? false
@@ -86,15 +104,112 @@
 
     ;; PM-2: Plan mode (read-only) denies writes and destructive operations
     (and (= mode :moca.mode/PLAN)
-         (or (= risk :moca.tool/WRITE) (= risk :moca.tool/DESTRUCTIVE) (= risk :moca.tool/EXTERNAL_EFFECT))
+         (contains? external-sink-risks risk)
          side-effecting?)
     (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/PLAN_MODE_READ_ONLY])
 
-    ;; PM-2: Taint rule - Ask when untrusted data influences arguments
-    (or (= taint-state :moca.trust/UNTRACEABLE)
-        (some #(contains? taint-state %) (vals call-args)))
-    (decision :effect :moca.decision/ASK :reason-codes [:moca.guardrail/TAINT_RULE])
+    ;; PM-2/PM-3: taint rule — untrusted influence on a sink requires Ask,
+    ;; whichever mode the run is in.
+    (and (contains? external-sink-risks risk)
+         (tainted-flow? taint-state))
+    (decision :effect :moca.decision/ASK
+              :reason-codes [:moca.guardrail/TAINT_RULE]
+              :prompt? true)
 
-    ;; Default: Allow for contained, non-sensitive operations
+    ;; Default: Allow for contained, untroubled operations
     :else
     (decision :effect :moca.decision/ALLOW :reason-codes [])))
+
+;; ---- Bypass preflight (§PM-3) ----
+
+(def verified-sandbox-types
+  "Sandbox implementations whose isolation the kernel has verified. Anything
+   else cannot carry Bypass mode."
+  #{:bwrap})
+
+(def ^:private sensitive-env-pattern
+  #"(?i)(key|token|secret|password|passwd|credential|auth)")
+
+(defn- ambient-credential-keys
+  "Environment entries a tool process must never see (§TL-5)."
+  [env]
+  (filter (fn [[k _]] (re-find sensitive-env-pattern (name k))) env))
+
+(defn preflight
+  "Verify the isolation Bypass mode depends on, before the run starts (§PM-3).
+
+   Returns {:ok? true} or {:ok? false, :reason kw, :detail str}. Refusing to
+   start is the point: silently degrading to Edit semantics would let a user
+   believe an autonomous run was still sandboxed."
+  [sandbox]
+  (cond
+    (nil? sandbox)
+    {:ok? false :reason :no-sandbox :detail "no sandbox configured"}
+
+    (not (contains? verified-sandbox-types (:type sandbox)))
+    {:ok? false
+     :reason :sandbox-not-verified
+     :detail (str "unverified sandbox type: " (pr-str (:type sandbox)))}
+
+    (not (:env-isolated? sandbox))
+    {:ok? false
+     :reason :ambient-credentials
+     :detail "the sandbox inherits the harness environment"}
+
+    (not= :denied (:network sandbox))
+    {:ok? false
+     :reason :unrestricted-egress
+     :detail "network egress is not denied"}
+
+    (seq (:bind-paths sandbox))
+    {:ok? false
+     :reason :host-paths-bound
+     :detail (str "host paths bound into the sandbox: " (pr-str (:bind-paths sandbox)))}
+
+    (seq (ambient-credential-keys (:env sandbox)))
+    {:ok? false
+     :reason :ambient-credentials
+     :detail (str "credential-like env vars: "
+                  (pr-str (mapv first (ambient-credential-keys (:env sandbox)))))}
+
+    :else
+    {:ok? true}))
+
+(defn authorize-start
+  "May a run start in this mode? (§PM-3)
+
+   Every mode may start; Bypass additionally requires a verified sandbox."
+  [mode sandbox]
+  (if (= mode :moca.mode/BYPASS)
+    (preflight sandbox)
+    {:ok? true}))
+
+;; ---- Remembered approvals (§PM-5) ----
+
+(defn approval-scope
+  "The tuple a remembered approval is scoped to (§PM-5): never a blanket
+   'always allow this tool'."
+  [& {:keys [principal operation tool target data-scope taint-state
+             sensitivity-level policy-version]}]
+  {:principal principal
+   :operation operation
+   :tool tool
+   :target target
+   :data-scope (set data-scope)
+   :taint-state (set (when (coll? taint-state) taint-state))
+   :sensitivity-level sensitivity-level
+   :policy-version policy-version})
+
+(defn approval-matches?
+  "True only when `remembered` covers exactly this scope and has not expired.
+
+   Any difference — target, data scope, taint state, sensitivity, policy
+   version — invalidates it, so an approval cannot travel to an operation other
+   than the one the user saw (§PM-5)."
+  [remembered scope now]
+  (and (some? remembered)
+       (every? (fn [k] (= (get remembered k) (get scope k)))
+               [:principal :operation :tool :target :data-scope :taint-state
+                :sensitivity-level :policy-version])
+       (number? (:expires-at remembered))
+       (< now (:expires-at remembered))))

@@ -28,7 +28,11 @@
 (defn bwrap-sandbox
   "Build a bubblewrap sandbox (§SB-1–SB-5).
    workspace: directory made available inside the sandbox (workspace + scratch only).
-   scratch: run-scoped scratch directory inside the sandbox filesystem scope."
+   scratch: run-scoped scratch directory inside the sandbox filesystem scope.
+
+   The declarations below are what `moca.guardrails/preflight` verifies before a
+   Bypass run may start (§PM-3), so they must describe what `bwrap-cmd` actually
+   enforces."
   [workspace scratch]
   {:type :bwrap
    :workspace (io/file workspace)
@@ -36,6 +40,9 @@
    :read-only-paths ["/usr" "/lib" "/lib64"]
    :bind-paths []
    :env {}
+   :env-isolated? true
+   :network :denied
+   :filesystem-scope :workspace-only
    :timeout-ms cfg/sandbox-timeout-ms})
 
 (defn- bwrap-cmd [sandbox cmd args]
@@ -52,6 +59,10 @@
            "--bind" ws ws
            "--bind" sc sc
            "--unshare-net"
+           ;; TL-5: a tool process must not inherit harness environment
+           ;; variables (API keys, tokens). Clear them, then set only a PATH.
+           "--clearenv"
+           "--setenv" "PATH" "/usr/local/bin:/usr/bin:/bin"
            "--chdir" ws]
           (cons cmd args))))
 
