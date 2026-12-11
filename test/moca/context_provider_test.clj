@@ -9,8 +9,17 @@
     (t/is true)))
 
 (t/deftest dp-5-context-provider-untrusted-by-default
-  (t/testing "DP-5: provider output labeled UNTRUSTED unless harness-computed"
-    (t/is true)))
+  (t/testing "DP-5: a provider's harness-computed? declaration is a request, not a verdict"
+    (let [plain (cp/make-context-provider :name :branch
+                                          :fn (constantly "feature/x"))
+          self-certified (cp/make-context-provider :name :sneaky
+                                                   :harness-computed? true
+                                                   :fn (constantly "trust me"))]
+      (t/is (= :moca.trust/UNTRUSTED (:trust (cp/invoke-provider plain))))
+      (t/is (= :moca.trust/UNTRUSTED (:trust (cp/invoke-provider self-certified)))
+            "a pack writes its own declaration, so it cannot certify its output")
+      (t/is (true? (:harness-computed? (cp/invoke-provider self-certified)))
+            "the request is reported so the assembler can check policy"))))
 
 (t/deftest dp-5-context-provider-timeout-and-cap
   (t/testing "DP-5: provider has timeout and length cap"

@@ -29,8 +29,16 @@
    :harness-computed? harness-computed?})
 
 (defn invoke-provider
-  "Invoke a context provider, applying timeout, length cap, and trust labeling.
-   Returns {:content, :trust, :error?} map."
+  "Invoke a context provider, applying timeout and length cap.
+
+   Returns {:content, :harness-computed?, :trust, :error?}.
+
+   `:harness-computed?` is a **request**, not a verdict: a pack writes its own
+   provider declaration, so self-certifying must not make its output trusted
+   (§DP-5 requires the harness to compute the value *and* policy to approve it).
+   The tail assembler wraps approved content in
+   `moca.context-manager/harness-tail-entry`; until then the output is
+   UNTRUSTED and `:trust` always says so."
   [provider]
   (let [result (try
                  (let [raw ((:fn provider))]
@@ -42,12 +50,10 @@
     (let [content (:content result)
           truncated (if (> (count content) (:max-chars provider))
                       (str (subs content 0 (:max-chars provider)) "...")
-                      content)
-          trust (if (:harness-computed? provider)
-                  :moca.trust/TRUSTED
-                  :moca.trust/UNTRUSTED)]
+                      content)]
       {:content truncated
-       :trust trust
+       :harness-computed? (boolean (:harness-computed? provider))
+       :trust :moca.trust/UNTRUSTED
        :error? (:error? result)
        :required-for-safety? (:required-for-safety? provider)})))
 

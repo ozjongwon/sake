@@ -108,14 +108,30 @@
 
 ;; ---- Trust and limiting of external content (§CX-4, §DP-5) ----
 
+(def ^:private harness-computed-key
+  "Marker minted only by `harness-tail-entry`.
+
+   It is namespaced privately on purpose: a provider result map carries
+   `:content`/`:trust`, so a caller or pack supplying tail content cannot
+   produce this key by accident, and a `:trust` field is never treated as a
+   verdict — only harness code that has checked policy may mint it."
+  :moca.context-manager/harness-computed)
+
 (defn harness-tail-entry
-  "Mark a tail value as computed by the harness from a fixed schema, which is
-   what makes it safe to render as TRUSTED (§CX-4, §DP-5). Use it for RunState
-   values such as iteration or budget."
+  "Wrap a tail value the harness computed from a fixed schema under policy
+   approval, which is what makes it safe to render as TRUSTED (§CX-4, §DP-5).
+
+   This is the only way to produce a trusted tail entry. Use it for RunState
+   values (iteration, budget) and for provider output the deployment has
+   approved; leave everything else unwrapped so it fails closed."
   [value]
   {:value value
-   :harness-computed? true
-   :trust :moca.trust/TRUSTED})
+   harness-computed-key true})
+
+(defn harness-computed-entry?
+  "True only for a value produced by `harness-tail-entry`."
+  [entry]
+  (and (map? entry) (true? (get entry harness-computed-key))))
 
 (defn- tail-entry-value [entry]
   (if (map? entry)
@@ -128,15 +144,11 @@
 (defn- tail-entry-trust
   "Trust of a tail entry, failing closed (§DP-5).
 
-   TRUSTED requires an explicit declaration — `:harness-computed?` (harness code
-   with a fixed schema) or `:trust :moca.trust/TRUSTED` from a policy-approved
-   source such as a harness-computed context provider. Everything else is
-   UNTRUSTED data, including a bare value: forgetting to label content must not
-   silently upgrade it."
+   Only a `harness-tail-entry` is TRUSTED. Everything else is UNTRUSTED data,
+   including a bare value and a provider map: forgetting to label content, or
+   asserting a label yourself, must never upgrade it."
   [entry]
-  (if (and (map? entry)
-           (or (:harness-computed? entry)
-               (= :moca.trust/TRUSTED (:trust entry))))
+  (if (harness-computed-entry? entry)
     :moca.trust/TRUSTED
     :moca.trust/UNTRUSTED))
 
