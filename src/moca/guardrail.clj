@@ -12,4 +12,8 @@
   #{:moca.guardrail/GUARDRAIL_ERROR
     :moca.guardrail/HARD_POLICY
     :moca.guardrail/PLAN_MODE_READ_ONLY
-    :moca.guardrail/TAINT_RULE})
+    :moca.guardrail/TAINT_RULE
+    :moca.guardrail/ANALYZER_ERROR
+    :moca.guardrail/PACK_SINK_RULE
+    :moca.guardrail/PACK_DENY_RULE
+    :moca.guardrail/DESTRUCTIVE_PATTERN})

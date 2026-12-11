@@ -61,3 +61,8 @@
    security-category interceptor that exceeds it fails closed."
   250)
 
+(def analyzer-timeout-ms
+  "Time budget for one pack policy analyzer (§DP-7). An analyzer that exceeds
+   it fails closed."
+  500)
+
