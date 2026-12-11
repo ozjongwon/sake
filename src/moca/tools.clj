@@ -1,7 +1,8 @@
 (ns moca.tools
   "Tool schema, validation, canonicalization, and output pipeline (§TL-1–TL-8,
    §TB-1–TB-3, §OF-1–OF-5 of docs/ARCHITECTURE.md)."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [moca.config :as cfg]))
 
 (defn ValidationError [message]
   (ex-info message {:type :validation-error}))
@@ -25,7 +26,7 @@
         :or {schema {}
              risk :moca.tool/READ_ONLY
              scopes #{}
-             timeout-ms 30000
+             timeout-ms cfg/sandbox-timeout-ms
              idempotency-support :none
              execute-fn (fn [args] {:status :succeeded :content ""})
              validate-fn default-validate
@@ -112,12 +113,15 @@
 
 (defn- cap-and-offload
   "Truncate oversized output and set offload ref (OF-3)."
-  [result size-cap]
+  [result & {:keys [size-cap head-chars tail-chars]
+              :or {size-cap cfg/max-output-size
+                   head-chars cfg/preview-head-chars
+                   tail-chars cfg/preview-tail-chars}}]
   (let [content (:content result)
         size (count content)]
     (if (> size size-cap)
       (assoc result
-             :content (str (subs content 0 4000) "..." (subs content (- size 4000)))
+             :content (str (subs content 0 head-chars) "..." (subs content (- size tail-chars)))
              :truncated true
              :offload-ref (str "offload-" (java.util.UUID/randomUUID)))
       (assoc result :truncated false))))
@@ -136,5 +140,5 @@
                         (throw (ex-info "Redaction failed - output withheld" {:type :redaction-failure}))))
         scanned     (assoc redacted :injection? (:injection? (scan-for-injection (:content redacted))))
         labeled     (assoc scanned :sensitivity :moca.sensitivity/INTERNAL)
-        capped      (cap-and-offload labeled 10000)]
+        capped      (cap-and-offload labeled)]
     capped))

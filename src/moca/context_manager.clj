@@ -6,13 +6,8 @@
    state injected only at the tail, external content escaped and labeled
    UNTRUSTED."
 
-  (:require [clojure.string :as str]))
-
-;; ---- Max length for external (UNTRUSTED) content blocks (CX-4) ----
-
-(def max-external-content-chars
-  "Maximum number of characters for external UNTRUSTED content blocks."
-  2000)
+  (:require [clojure.string :as str]
+            [moca.config :as cfg]))
 
 ;; ---- Build context ----
 
@@ -68,12 +63,20 @@
   (str/join "\n---\n" (map serialize-context-item items)))
 
 (defn- serialize-context-item
-  "Serialize a single context item."
+  "Serialize a single context item (CX-4). External (UNTRUSTED) content is
+   length-limited and escaped."
   [item]
-  (str "[role=" (:role item)
-       "] [trust=" (name (:trust item))
-       "] [sensitivity=" (name (:sensitivity item))
-       "]\n" (:content item)))
+  (let [content (:content item)
+        content (if (= :moca.trust/UNTRUSTED (:trust item))
+                  (let [limited (if (> (count content) cfg/max-external-content-chars)
+                                  (str (subs content 0 cfg/max-external-content-chars) "...")
+                                  content)]
+                    (escape-external limited))
+                  content)]
+    (str "[role=" (:role item)
+         "] [trust=" (name (:trust item))
+         "] [sensitivity=" (name (:sensitivity item))
+         "]\n" content)))
 
 (defn- serialize-tail
   "Build the tail section with volatile state only (CX-4).

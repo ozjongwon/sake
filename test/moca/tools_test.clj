@@ -1,6 +1,7 @@
 (ns moca.tools-test
   (:require [clojure.test :as t]
             [moca.tools :as tools]
+            [moca.config :as cfg]
             [clojure.string :as str]))
 
 ;; ---- Shared helper ----
@@ -162,7 +163,7 @@
           result (tools/execute-and-pipeline tool {:msg "hello"})]
       (t/is (:truncated result))
       (t/is (:offload-ref result))
-      (t/is (< (count (:content result)) 10000)))))
+      (t/is (< (count (:content result)) cfg/max-output-size)))))
 
 ;; ---- OF-5: Provenance assigned by harness code ----
 

@@ -1,0 +1,45 @@
+(ns moca.config
+  "Configuration defaults for the Agent Harness (§9 of docs/ARCHITECTURE.md).
+   All values are configurable via the harness config map; these are the
+   defaults used when no config override is supplied."
+  )
+
+;; ---- Output pipeline limits (OF-3) ----
+
+(def max-output-size
+  "Maximum size of tool output content before offload/truncation (§OF-3)."
+  10000)
+
+(def preview-head-chars
+  "Number of characters kept from the head of truncated output (§OF-3)."
+  4000)
+
+(def preview-tail-chars
+  "Number of characters kept from the tail of truncated output (§OF-3)."
+  4000)
+
+;; ---- Context limits (CX-4) ----
+
+(def max-external-content-chars
+  "Maximum length for external (UNTRUSTED) content blocks in context (§CX-4)."
+  2000)
+
+;; ---- Sandbox limits (SB-4) ----
+
+(def sandbox-read-buffer-size
+  "Buffer size for reading streams inside the sandbox (§SB-4)."
+  4096)
+
+(def sandbox-timeout-ms
+  "Default timeout for sandboxed tool execution (§SB-4)."
+  30000)
+
+;; ---- Compaction thresholds (CX-5) ----
+
+(def compaction-trigger-ratio
+  "Utilization threshold that triggers compaction (§CX-5)."
+  0.85)
+
+(def compaction-target-ratio
+  "Target utilization ratio after compaction (§CX-5)."
+  0.35)

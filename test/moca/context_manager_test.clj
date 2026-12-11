@@ -1,6 +1,7 @@
 (ns moca.context-manager-test
   (:require [clojure.test :as t]
-            [moca.context-manager :as cm]))
+            [moca.context-manager :as cm]
+            [moca.config :as cfg]))
 
 ;; ---- CX-3: Prefix stability ----
 
@@ -86,7 +87,7 @@
     (t/is (re-find #"TRUSTED" serialized))))
 
 (t/deftest cx-4-external-values-are-untrusted-and-escaped
-  (let [external-content (apply str (repeat 3000 "x"))
+  (let [external-content (apply str (repeat (+ cfg/max-external-content-chars 1000) "x"))
         item  {:role :user :content external-content
                :trust :moca.trust/UNTRUSTED
                :taint-sources #{:external-source}
@@ -98,4 +99,4 @@
                                  :tail-state {}})
         serialized (cm/serialize-request ctx)]
     (t/is (re-find #"UNTRUSTED" serialized))
-    (t/is (<= (count serialized) 5000)))))
+    (t/is (<= (count serialized) (+ cfg/max-external-content-chars 2000))))))

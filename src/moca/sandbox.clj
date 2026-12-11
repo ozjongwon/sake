@@ -2,7 +2,8 @@
   "Sandbox seam (§SB-1–SB-5, TL-3): isolated tool execution.
    All tools run inside the sandbox; no host credentials visible to tool processes.
    Applies to every tool in every profile."
-  (:require [clojure.java.io :as io]))
+  (:require [clojure.java.io :as io]
+            [moca.config :as cfg]))
 
 ;; ---- Protocol (the seam) ----
 
@@ -14,7 +15,7 @@
 ;; ---- Helpers ----
 
 (defn- read-stream [^java.io.InputStream is]
-  (let [buf (byte-array 4096)
+  (let [buf (byte-array cfg/sandbox-read-buffer-size)
         out (java.io.ByteArrayOutputStream.)]
     (loop [n (.read is buf)]
       (if (neg? n)
@@ -35,7 +36,7 @@
    :read-only-paths ["/usr" "/lib" "/lib64"]
    :bind-paths []
    :env {}
-   :timeout-ms 30000})
+   :timeout-ms cfg/sandbox-timeout-ms})
 
 (defn- bwrap-cmd [sandbox cmd args]
   (let [ws  (.getPath (:workspace sandbox))
