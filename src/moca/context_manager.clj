@@ -162,12 +162,26 @@
 (defn- escape-external
   "Escape external content so it cannot break out of its block (CX-4).
 
+   The conventions, and why each is needed:
+
+   - newline -> `\\n`: without it, content could start a new line and forge a
+     section header (`--- End Prefix ---`) or a whole extra entry.
+   - quote -> `\\\"`: keeps a value from closing a quoted span.
+   - `[` / `]` -> `\\[` / `\\]`: trust, role, and sensitivity markers are
+     bracketed tokens. Without this, content could contain a literal
+     `[TRUSTED]` sitting next to the real label, leaving the model unable to
+     tell structure from data. Escaped brackets mean every unescaped bracket
+     in the request belongs to the harness.
+
    `clojure.string/escape` is used rather than `str/replace` with a pattern:
    `Matcher.replaceAll` treats a backslash in the replacement as an escape, so
-   the replacement \"\\\\n\" meant a literal `n` — newlines were deleted instead
-   of escaped, and quotes were left unescaped."
+   the replacement for a newline became a literal `n` — newlines were deleted
+   instead of escaped, and quotes were left unescaped."
   [content]
-  (str/escape content {\newline "\\n" \" "\\\""}))
+  (str/escape content {\newline "\\n"
+                       \" "\\\""
+                       \[ "\\["
+                       \] "\\]"}))
 
 ;; ---- Public API for context item creation ----
 
