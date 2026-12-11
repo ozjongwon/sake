@@ -3,18 +3,37 @@
    Defines the EventBus/Observer protocols so the in-process default can be
    swapped for Kafka, RabbitMQ, etc. without touching callers.
    Observers are outside the data path; their failure does not affect the run.
-   Payloads are redacted and sensitivity-filtered before emission.")
+   Payloads are redacted and sensitivity-filtered before emission."
+  (:require [moca.audit :as audit]))
 
 ;; ---- Event types ----
 
 (def event-types
+  "Event types the bus carries (§3.5). Includes the audit-facing kinds so a
+   caller never needs an event the bus cannot express."
   #{:moca.event/RUN_START
     :moca.event/LLM_REQUEST
     :moca.event/LLM_RESPONSE
     :moca.event/GUARDRAIL_DECISION
     :moca.event/PRE_TOOL_USE
     :moca.event/POST_TOOL_USE
+    :moca.event/APPROVAL_REQUIRED
+    :moca.event/APPROVAL_RESOLVED
+    :moca.event/TAINT_TRANSITION
+    :moca.event/SENSITIVITY_TRANSITION
+    :moca.event/PACK_LOADED
+    :moca.event/PACK_REVOKED
+    :moca.event/COMPACTION
+    :moca.event/TOOL_BLOCKED
+    :moca.event/SIDE_EFFECT
+    :moca.event/AUDIT_WRITE_FAILED
     :moca.event/STOP})
+
+(def audit-critical-event-types
+  "Event types that must be audit-written ahead of their action (§EV-3). The
+   audit store is the authority; the bus must be able to carry everything it
+   demands, which `moca.run-state-test` asserts."
+  audit/critical-event-types)
 
 ;; ---- Terminal statuses ----
 
