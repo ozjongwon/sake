@@ -32,7 +32,7 @@
 (declare serialize-prefix serialize-tail
          serialize-fixed-tooling serialize-context-items serialize-context-item
          serialize-tail-state serialize-tail-entry
-         escape-external)
+         tail-entry-trust tail-entry-value cap-external escape-external)
 
 ;; ---- Serialize request ----
 
@@ -71,10 +71,7 @@
   [item]
   (let [content (:content item)
         content (if (= :moca.trust/UNTRUSTED (:trust item))
-                  (let [limited (if (> (count content) cfg/max-external-content-chars)
-                                  (str (subs content 0 cfg/max-external-content-chars) "...")
-                                  content)]
-                    (escape-external limited))
+                  (escape-external (cap-external content))
                   content)]
     (str "[role=" (:role item)
          "] [trust=" (name (:trust item))
@@ -94,21 +91,71 @@
 (defn- serialize-tail-state
   "Serialize tail state with trust labels."
   [tail-state]
-  (str/join "\n" (map #(serialize-tail-entry %1 %2) (keys tail-state) (vals tail-state))))
+  (str/join "\n" (map (fn [[k v]] (serialize-tail-entry k v)) tail-state)))
 
 (defn- serialize-tail-entry
-  "Serialize a single tail entry."
-  [k v]
-  (str k ": " v " [TRUSTED]"))
+  "Serialize one tail entry with its trust label (§CX-4, §DP-5).
+
+   UNTRUSTED entries are capped and escaped exactly like context items, so tail
+   content cannot inject a line break or fake a `[TRUSTED]` marker of its own."
+  [k entry]
+  (let [trust (tail-entry-trust entry)
+        raw (str (tail-entry-value entry))
+        content (if (= :moca.trust/TRUSTED trust)
+                  raw
+                  (escape-external (cap-external raw)))]
+    (str k ": " content " [" (name trust) "]")))
+
+;; ---- Trust and limiting of external content (§CX-4, §DP-5) ----
+
+(defn harness-tail-entry
+  "Mark a tail value as computed by the harness from a fixed schema, which is
+   what makes it safe to render as TRUSTED (§CX-4, §DP-5). Use it for RunState
+   values such as iteration or budget."
+  [value]
+  {:value value
+   :harness-computed? true
+   :trust :moca.trust/TRUSTED})
+
+(defn- tail-entry-value [entry]
+  (if (map? entry)
+    (cond
+      (contains? entry :value) (:value entry)
+      (contains? entry :content) (:content entry)
+      :else entry)
+    entry))
+
+(defn- tail-entry-trust
+  "Trust of a tail entry, failing closed (§DP-5).
+
+   TRUSTED requires an explicit declaration — `:harness-computed?` (harness code
+   with a fixed schema) or `:trust :moca.trust/TRUSTED` from a policy-approved
+   source such as a harness-computed context provider. Everything else is
+   UNTRUSTED data, including a bare value: forgetting to label content must not
+   silently upgrade it."
+  [entry]
+  (if (and (map? entry)
+           (or (:harness-computed? entry)
+               (= :moca.trust/TRUSTED (:trust entry))))
+    :moca.trust/TRUSTED
+    :moca.trust/UNTRUSTED))
+
+(defn- cap-external [content]
+  (if (> (count content) cfg/max-external-content-chars)
+    (str (subs content 0 cfg/max-external-content-chars) "...")
+    content))
 
 ;; ---- Escape external content ----
 
 (defn- escape-external
-  "Escape external content for safe inclusion (CX-4)."
+  "Escape external content so it cannot break out of its block (CX-4).
+
+   `clojure.string/escape` is used rather than `str/replace` with a pattern:
+   `Matcher.replaceAll` treats a backslash in the replacement as an escape, so
+   the replacement \"\\\\n\" meant a literal `n` — newlines were deleted instead
+   of escaped, and quotes were left unescaped."
   [content]
-  (-> content
-      (str/replace #"\n" "\\n")
-      (str/replace #"\"" "\\\"")))
+  (str/escape content {\newline "\\n" \" "\\\""}))
 
 ;; ---- Public API for context item creation ----
 
