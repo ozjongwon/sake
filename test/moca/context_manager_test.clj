@@ -100,17 +100,31 @@
                                      :budget-remaining 12}))))))
 
 (t/deftest cx-3-no-in-place-mutation-except-compaction
-  (let [original-item {:role :user :content "hello"
-                       :trust :moca.trust/USER
-                       :taint-sources #{}
-                       :provenance {:source-type :user}
-                       :sensitivity :moca.sensitivity/INTERNAL}
-        ctx (cm/build-context {:run-id "run-1"
-                               :items [original-item]
-                               :fixed-tooling []})]
-    (t/is (= :user (:role original-item)))
-    (t/is (= "hello" (:content original-item)))
-    (t/is (= :moca.trust/USER (:trust original-item)))))
+  (t/testing "CX-3: building a request never rewrites earlier turns"
+    (let [original-item {:role :user
+                         :content "hello"
+                         :trust :moca.trust/USER
+                         :taint-sources #{:src-1}
+                         :provenance {:source-type :user}
+                         :sensitivity :moca.sensitivity/INTERNAL}
+          input-items [original-item]
+          ctx1 (cm/build-context {:run-id "run-1"
+                                  :items input-items
+                                  :fixed-tooling []})
+          ctx2 (cm/build-context {:run-id "run-1"
+                                  :items (conj (:items ctx1)
+                                               {:role :assistant :content "hi"})
+                                  :fixed-tooling []})]
+      ;; The built context keeps the item verbatim: no field dropped, no content
+      ;; coerced. Compaction is the only place allowed to rewrite a turn.
+      (t/is (= [original-item] (:items ctx1)))
+      (t/is (= original-item (first (:items ctx1)))
+            "provenance, taint, and sensitivity survive the build")
+      ;; The caller's collection is not modified.
+      (t/is (= [original-item] input-items))
+      ;; Adding a turn to a new context leaves the earlier context untouched.
+      (t/is (= 1 (count (:items ctx1))))
+      (t/is (= 2 (count (:items ctx2)))))))
 
 ;; ---- CX-4: Tail injection ----
 
