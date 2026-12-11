@@ -96,6 +96,24 @@
     (terminal? (:status durable-state)) (:status durable-state)
     :else outcome-unknown))
 
+(defn recover-run
+  "What a restart may conclude about one run, from durable state alone (§SM-4).
+
+   Returns {:run-id, :status <recovery status>, :response <answer or nil>}.
+
+   `:response` is returned only when the durable state says the run is
+   `completed`. A final answer that was generated but never committed is *not* a
+   result: handing it back would report an answer the durable state never agreed
+   to, which is exactly what CL-4's commit-before-completed ordering exists to
+   prevent. An `OUTCOME_UNKNOWN` run is re-run or reported as a safe partial, not
+   resumed as though it had finished."
+  [store run-id]
+  (let [state (durable/fetch store run-id)
+        status (recovery-status state)]
+    {:run-id run-id
+     :status status
+     :response (when (= status completed) (:final-response state))}))
+
 ;; ---- Persisted transitions (§SM-1, §SM-5) ----
 
 (defn transition!

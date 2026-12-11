@@ -28,10 +28,31 @@
 (defn- state-file [root run-id]
   (java.io.File. (run-dir root run-id) "state.edn"))
 
-(defn- fsync-file [^java.io.File f]
+(defn- fsync-file
+  "Force a file's contents to disk.
+
+   Opened for update, not for writing: `FileOutputStream` without append mode
+   truncates, which quietly emptied the write-ahead log after every commit —
+   after which `recover` had nothing to replay."
+  [^java.io.File f]
   (when (and (.exists f) (not (.isDirectory f)))
-    (with-open [out (java.io.FileOutputStream. f)]
-      (.sync (.getFD out)))))
+    (with-open [raf (java.io.RandomAccessFile. f "rw")]
+      (.sync (.getFD raf)))))
+
+(defn- fsync-dir
+  "Force a directory entry to disk, so a rename into it survives a crash.
+
+   Best-effort: not every platform can open a directory for sync, and a
+   filesystem that refuses must not turn a commit into a failure."
+  [^java.io.File d]
+  (when (.isDirectory d)
+    (try
+      (with-open [ch (java.nio.channels.FileChannel/open
+                      (.toPath d)
+                      (into-array java.nio.file.OpenOption
+                                  [java.nio.file.StandardOpenOption/READ]))]
+        (.force ch true))
+      (catch Throwable _ nil))))
 
 (defn- write-edn [^java.io.File f data]
   (let [tmp (java.io.File. (str (.getPath f) ".tmp"))]
@@ -65,7 +86,7 @@
                  ;; Then commit the state file atomically
                  (write-edn sf state)
                  ;; fsync the directory so the rename is durable
-                 (fsync-file rdir)
+                 (fsync-dir rdir)
                  state))
       (fetch [_ run-id]
              (let [sf (state-file root run-id)]

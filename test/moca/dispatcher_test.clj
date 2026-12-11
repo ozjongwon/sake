@@ -5,6 +5,7 @@
             [moca.checkpoint :as checkpoint]
             [moca.dispatcher :as d]
             [moca.interceptor :as ic]
+            [moca.operation :as operation]
             [moca.run :as run]
             [moca.supervised :as supervised]
             [moca.types :as types]))
@@ -36,7 +37,8 @@
 
 (defn- pipeline
   "A dispatcher pipeline whose stages record their invocations in `order`."
-  [& {:keys [order authorize guardrail interceptors execute auditor check validate]
+  [& {:keys [order authorize guardrail interceptors execute auditor check validate
+             operations]
       :or {authorize (fn [_ _] {:effect :moca.decision/ALLOW :reason-codes []})
            execute (fn [c] {:call-id (:id c) :status :succeeded :content "ok"})
            validate identity}
@@ -57,6 +59,7 @@
              :order order}
       (some? auditor) (assoc :auditor auditor)
       (some? check) (assoc :check check)
+      (some? operations) (assoc :operations operations)
       (contains? opts :max-rewrite-depth) (assoc :max-rewrite-depth (:max-rewrite-depth opts)))))
 
 ;; ---- T29 / CL-9: call ids ----
@@ -321,3 +324,91 @@
       (t/is (= :moca.dispatch/EXECUTED (:outcome result)))
       (t/is (= 1 (get-in result [:rs :iteration])))
       (t/is (= 0 (get-in result [:rs :consecutive-violations]))))))
+
+;; ---- CK-5 / CL-10: idempotency on the execution path ----
+
+(t/deftest ck-5-a-retry-is-a-lookup-not-a-second-side-effect
+  (t/testing "CK-5: the same operation, retried, returns what it recorded"
+    (let [ops (operation/memory-store)
+          executed (atom 0)
+          execute (fn [c]
+                    (swap! executed inc)
+                    {:call-id (:id c) :status :succeeded :content "one"})
+          first-result (d/dispatch call [] (rs) (pipeline :operations ops :execute execute))
+          ;; CL-9 forbids reusing a call id, so a retry arrives with a fresh one:
+          ;; the operation, not the id, is what the key is built from.
+          retry (d/dispatch (assoc call :id "c2") [] (rs)
+                            (pipeline :operations ops :execute execute))]
+      (t/is (= :moca.dispatch/EXECUTED (:outcome first-result)))
+      (t/is (= :moca.dispatch/EXECUTED (:outcome retry)))
+      (t/is (= 1 @executed) "the side effect happened exactly once")
+      (t/is (true? (:replayed? retry)))
+      (t/is (= (:result first-result) (:result retry))
+            "the retry is handed the recorded result"))))
+
+(t/deftest ck-5-a-different-operation-is-not-suppressed
+  (t/testing "CK-5: two genuinely different calls both execute"
+    (let [ops (operation/memory-store)
+          executed (atom 0)
+          execute (fn [c] (swap! executed inc) {:call-id (:id c) :status :succeeded})]
+      (d/dispatch call [] (rs) (pipeline :operations ops :execute execute))
+      (d/dispatch (assoc call :id "c2" :target "other@corp.com") [] (rs)
+                  (pipeline :operations ops :execute execute))
+      (t/is (= 2 @executed)
+            "the target is part of the call, so it is part of the operation"))))
+
+(t/deftest cl-10-an-ambiguous-operation-is-never-retried
+  (t/testing "CL-10: an unknown outcome stops the call instead of repeating it"
+    (let [ops (operation/memory-store)
+          executed (atom 0)
+          ;; The tool reports that it cannot tell whether the effect landed.
+          unknown-run (d/dispatch call [] (rs)
+                                  (pipeline :operations ops
+                                            :execute (fn [_]
+                                                       (swap! executed inc)
+                                                       {:status :moca.tool/UNKNOWN})))
+          retry (d/dispatch (assoc call :id "c2") [] (rs)
+                            (pipeline :operations ops
+                                      :execute (fn [c]
+                                                 (swap! executed inc)
+                                                 {:call-id (:id c) :status :succeeded})))]
+      (t/is (= :moca.dispatch/EXECUTED (:outcome unknown-run))
+            "the first attempt did run — with an outcome nobody knows")
+      (t/is (= :moca.dispatch/UNKNOWN (:outcome retry)))
+      (t/is (= :outcome-unknown (:reason retry)))
+      (t/is (= 1 @executed) "the retry executed nothing")
+      (t/is (false? (:reconcilable? retry))
+            "this tool neither idempotent nor queryable: a human reconciles")
+      (t/is (= 1 (get-in retry [:rs :consecutive-errors]))
+            "uncertainty advances the error budget, not the violation budget")
+      (t/is (= 0 (get-in retry [:rs :consecutive-violations]))))))
+
+(t/deftest cl-10-reconciliation-settles-the-ambiguous-call
+  (t/testing "CL-10: an UNKNOWN operation is settled once, not re-executed"
+    (let [ops (operation/memory-store)
+          executed (atom 0)
+          execute (fn [c] (swap! executed inc) {:call-id (:id c) :status :succeeded})
+          _ (d/dispatch call [] (rs)
+                        (pipeline :operations ops
+                                  :execute (fn [_]
+                                             (swap! executed inc)
+                                             {:status :moca.tool/UNKNOWN})))
+          ambiguous (first (operation/all-ops ops))]
+      (t/is (= operation/unknown (:state ambiguous))
+            "the tool said it could not tell, so the record says UNKNOWN")
+      (operation/reconcile! ops ambiguous operation/succeeded
+                           :result-ref {:status :succeeded :content "settled"})
+      (let [settled (d/dispatch (assoc call :id "c3") [] (rs)
+                                (pipeline :operations ops :execute execute))]
+        (t/is (= :moca.dispatch/EXECUTED (:outcome settled)))
+        (t/is (true? (:replayed? settled)))
+        (t/is (= "settled" (get-in settled [:result :content])))
+        (t/is (= 1 @executed) "the reconciliation is returned, not re-executed")))))
+
+(t/deftest ck-5-read-only-calls-are-not-recorded
+  (t/testing "CK-5: idempotency is for side effects; a read has nothing to deduplicate"
+    (let [ops (operation/memory-store)
+          result (d/dispatch (assoc call :side-effecting? false) [] (rs)
+                             (pipeline :operations ops))]
+      (t/is (= :moca.dispatch/EXECUTED (:outcome result)))
+      (t/is (empty? (operation/all-ops ops))))))

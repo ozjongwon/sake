@@ -14,6 +14,7 @@
   (:require [clojure.string :as str]
             [moca.audit :as audit]
             [moca.interceptor :as interceptor]
+            [moca.operation :as operation]
             [moca.run :as run]))
 
 ;; ---- Call-ID ledger (§CL-9) ----
@@ -191,6 +192,10 @@
     :moca.dispatch/ASKED (if (run/legal-transition? (:status rs) run/paused-approval)
                            (run/transition rs run/paused-approval)
                            rs)
+    ;; An unknown outcome is the harness's uncertainty, not a model violation:
+    ;; it advances the error budget, which is the counter that ends a run that
+    ;; is going nowhere (§CL-2).
+    :moca.dispatch/UNKNOWN (update rs :consecutive-errors inc)
     (update rs :consecutive-violations inc)))
 
 (defn- deny-outcome
@@ -242,31 +247,141 @@
      :failures failures
      :rs (next-run-state rs :moca.dispatch/ASKED)}))
 
+(defn- operation-record
+  "The `PREPARED` record for a call about to run (§CK-5)."
+  [pipeline call]
+  (let [fields (:audit-fields pipeline)]
+    (operation/record :principal (:principal fields)
+                      :tenant (:tenant fields)
+                      :run-id (:run-id fields)
+                      :call call)))
+
+(defn- replay-outcome
+  "The operation already finished: hand back what it recorded, execute nothing
+   (§CK-5). This is what makes a retried call a lookup rather than a second
+   side effect."
+  [call decision rs failures record]
+  {:outcome :moca.dispatch/EXECUTED
+   :replayed? true
+   :call call
+   :decision decision
+   :result (:result-ref record)
+   :operation record
+   :failures failures
+   :rs (next-run-state rs :moca.dispatch/EXECUTED)})
+
+(defn- ambiguous-outcome
+  "The operation's outcome is not knowable: nothing runs, and nothing may be
+   reported as a success (§CL-10, §CK-6).
+
+   `:reconcilable?` says whether a status query can settle it; when it cannot,
+   a human has to, and automatic retry is forbidden."
+  [call decision rs failures record]
+  {:outcome :moca.dispatch/UNKNOWN
+   :reason :outcome-unknown
+   :call call
+   :decision decision
+   :operation record
+   :reconcilable? (operation/reconcilable? call)
+   :failures failures
+   :feedback (feedback
+              "a previous attempt at this call has an unknown outcome; it was not retried")
+   :rs (next-run-state rs :moca.dispatch/UNKNOWN)})
+
+(defn- tracked-execute
+  "Claim the operation, run it once, and record the outcome (§CK-5).
+
+   Claiming before executing is what makes the record honest: a crash between
+   the claim and the outcome write leaves `EXECUTING`, which recovery turns into
+   `UNKNOWN` rather than into a lost fact.
+
+   A tool that may have been accepted must say so in its result (`:status
+   :unknown`); an exception is recorded as `FAILED`, because a throw is the
+   shape of a call that never reached the remote."
+  [ops record execute call]
+  (let [{claimed :record claimed? :claimed?} (operation/begin-op! ops record)]
+    (when-not claimed?
+      ;; Lost the claim between the readiness check and the claim itself:
+      ;; refusing beats executing twice.
+      (throw (ex-info "the operation was claimed by another attempt"
+                      {:type :moca.operation/ALREADY_CLAIMED
+                       :idem-key (:idem-key record)})))
+    (let [result (try
+                   (execute call)
+                   (catch Throwable t
+                     (operation/finish! ops claimed operation/failed
+                                        :result-ref {:status :failed
+                                                     :error (str t)})
+                     (throw t)))
+          status (:status result)]
+      (cond
+        (contains? #{:moca.tool/UNKNOWN :unknown} status)
+        (do (operation/mark-unknown! ops claimed) result)
+
+        (contains? #{:moca.tool/FAILED :failed} status)
+        (do (operation/finish! ops claimed operation/failed :result-ref result) result)
+
+        :else
+        (do (operation/finish! ops claimed operation/succeeded :result-ref result) result)))))
+
 (defn- execute-outcome
-  "Execute an allowed call. A side-effecting call is audit-written ahead of
-   execution; if that write fails the call is blocked (EV-3)."
+  "Execute an allowed call.
+
+   A side-effecting call is audit-written ahead of execution; if that write
+   fails the call is blocked (EV-3). With an `:operations` store, a
+   side-effecting call is additionally keyed by its idempotency key, so a
+   repeat returns the recorded result instead of executing and an ambiguous
+   operation runs nothing (§CK-5, §CK-6, §CL-10).
+
+   The order is deliberate: the readiness check happens *before* the write-ahead
+   record (a replay must not be audited as a side effect that never happened),
+   and the claim happens after it (a failed audit write must not leave an
+   `EXECUTING` record for a call that never ran)."
   [pipeline call decision rs failures]
   (if-let [execute (:execute pipeline)]
-    (if (and (:side-effecting? call) (:auditor pipeline))
-      (let [outcome (audit/guarded (:auditor pipeline)
-                                   (audit-record pipeline :moca.event/SIDE_EFFECT
-                                                 call decision)
-                                   (fn [] (execute call)))]
-        (if (:blocked? outcome)
-          (blocked-outcome call decision rs nil)
-          {:outcome :moca.dispatch/EXECUTED
-           :call call
-           :decision decision
-           :result (:value outcome)
-           :audit (:audit outcome)
-           :failures failures
-           :rs (next-run-state rs :moca.dispatch/EXECUTED)}))
-      {:outcome :moca.dispatch/EXECUTED
-       :call call
-       :decision decision
-       :result (execute call)
-       :failures failures
-       :rs (next-run-state rs :moca.dispatch/EXECUTED)})
+    (if-let [ops (when (and (:operations pipeline) (:side-effecting? call))
+                   (:operations pipeline))]
+      (let [record   (operation-record pipeline call)
+            existing (operation/fetch-op ops (:idem-key record))]
+        (case (operation/status-of existing)
+          :replay    (replay-outcome call decision rs failures existing)
+          :ambiguous (ambiguous-outcome call decision rs failures existing)
+          (let [run     (fn [] (tracked-execute ops record execute call))
+                outcome (if-let [auditor (:auditor pipeline)]
+                          (audit/guarded auditor
+                                         (audit-record pipeline :moca.event/SIDE_EFFECT
+                                                       call decision)
+                                         run)
+                          {:blocked? false :value (run)})]
+            (if (:blocked? outcome)
+              (blocked-outcome call decision rs nil)
+              {:outcome :moca.dispatch/EXECUTED
+               :call call
+               :decision decision
+               :result (:value outcome)
+               :operation (operation/fetch-op ops (:idem-key record))
+               :failures failures
+               :rs (next-run-state rs :moca.dispatch/EXECUTED)}))))
+      (if (and (:side-effecting? call) (:auditor pipeline))
+        (let [outcome (audit/guarded (:auditor pipeline)
+                                     (audit-record pipeline :moca.event/SIDE_EFFECT
+                                                   call decision)
+                                     (fn [] (execute call)))]
+          (if (:blocked? outcome)
+            (blocked-outcome call decision rs nil)
+            {:outcome :moca.dispatch/EXECUTED
+             :call call
+             :decision decision
+             :result (:value outcome)
+             :audit (:audit outcome)
+             :failures failures
+             :rs (next-run-state rs :moca.dispatch/EXECUTED)}))
+        {:outcome :moca.dispatch/EXECUTED
+         :call call
+         :decision decision
+         :result (execute call)
+         :failures failures
+         :rs (next-run-state rs :moca.dispatch/EXECUTED)}))
     {:outcome :moca.dispatch/EXECUTED
      :call call
      :decision decision
@@ -289,13 +404,18 @@
      :view              read-only view handed to interceptors
      :auditor           moca.audit auditor (enables write-ahead)
      :audit-fields      run-id/trace-id/principal/tenant/policy-version/...
+     :operations        moca.operation/OperationStore; enables idempotency
      :check             fn [call decision] → checkpoint (enables durable Ask)
      :execute           fn call → ToolResult
      :max-rewrite-depth bound on rewrite re-entry
 
    Returns {:outcome kw, :rs <next RunState>, plus :call, :decision, :result,
-   :checkpoint, :feedback, :audit, :failures as applicable}. Outcomes:
-   :EXECUTED, :DENIED, :ASKED, :REJECTED, :BLOCKED.
+   :checkpoint, :feedback, :audit, :operation, :failures as applicable}.
+   Outcomes: :EXECUTED, :DENIED, :ASKED, :REJECTED, :BLOCKED, :UNKNOWN.
+
+   `:UNKNOWN` is a side-effecting call whose previous attempt has an unknowable
+   outcome: nothing ran, nothing is claimed to have run, and the caller must
+   reconcile rather than retry (CL-10).
 
    An unrecognized decision effect is treated as a denial: an effect the kernel
    does not understand must never reach the execute branch."

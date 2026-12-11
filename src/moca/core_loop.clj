@@ -29,9 +29,14 @@
     (cond
       (= kind :moca.response/FINAL_ANSWER)
       ;; CL-5: final answer only after required tool operations known state.
-      ;; CL-4: durable commit before status becomes completed.
+      ;; CL-4: durable commit before status becomes completed. The answer
+      ;; travels in the state so committing the state *is* committing the
+      ;; answer: a crash before that commit leaves nothing a restart could
+      ;; report as a result (§SM-4).
       {:ctx ctx
-       :rs (assoc rs :status :moca.run/COMPLETED)
+       :rs (assoc rs
+                  :status :moca.run/COMPLETED
+                  :final-response (:answer response))
        :result (:answer response)
        :stopped? true}
 
@@ -49,6 +54,13 @@
 
               :moca.dispatch/ASKED
               {:ctx ctx :rs rs' :result :moca.loop/ASKED :stopped? false}
+
+              ;; The previous attempt's outcome is unknowable: nothing ran and
+              ;; nothing is reported as having run. The run stops rather than
+              ;; guessing — a harness that keeps turning after an ambiguous
+              ;; side effect is one that cannot say what it has done (§CL-10).
+              :moca.dispatch/UNKNOWN
+              {:ctx ctx :rs rs' :result :moca.loop/UNKNOWN :stopped? true}
 
               :moca.dispatch/DENIED
               {:ctx ctx :rs rs' :result :moca.loop/DENIED :stopped? false}

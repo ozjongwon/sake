@@ -149,6 +149,28 @@
     (t/is (= run/completed (run/recovery-status {:status run/completed})))
     (t/is (= run/aborted (run/recovery-status {:status run/aborted})))))
 
+(t/deftest t23-a-generated-answer-is-not-a-committed-one
+  (t/testing "T23: recovery reports what was committed, never what was generated"
+    (let [store (durable/fs-store (tmp-dir))]
+      ;; The run was mid-turn when the process died: an answer existed in
+      ;; memory, but nothing ever wrote it down.
+      (durable/commit! store "run-t23" {:run-id "run-t23" :status run/running})
+      (let [recovered (run/recover-run store "run-t23")]
+        (t/is (= run/outcome-unknown (:status recovered))
+              "a run whose last turn never committed is not completed")
+        (t/is (nil? (:response recovered))
+              "and no answer is returned as if it had been committed")))))
+
+(t/deftest t23-a-committed-answer-is-returned
+  (t/testing "T23: the positive case — committed state carries the answer"
+    (let [store (durable/fs-store (tmp-dir))]
+      (durable/commit! store "run-t23b" {:run-id "run-t23b"
+                                         :status run/completed
+                                         :final-response "42"})
+      (let [recovered (run/recover-run store "run-t23b")]
+        (t/is (= run/completed (:status recovered)))
+        (t/is (= "42" (:response recovered)))))))
+
 ;; ---- Event bus vocabulary (§3.5, EV-3) ----
 
 (t/deftest event-types-cover-every-audit-critical-event
