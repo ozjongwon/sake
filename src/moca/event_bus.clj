@@ -24,6 +24,8 @@
     :moca.event/PACK_LOADED
     :moca.event/PACK_REVOKED
     :moca.event/COMPACTION
+    :moca.event/SKILL_LOADED
+    :moca.event/CONTEXT_PROVIDER_ERROR
     :moca.event/TOOL_BLOCKED
     :moca.event/SIDE_EFFECT
     :moca.event/AUDIT_WRITE_FAILED

@@ -24,6 +24,17 @@
   "Maximum length for external (UNTRUSTED) content blocks in context (§CX-4)."
   2000)
 
+;; ---- Context providers (DP-5) ----
+
+(def context-provider-timeout-ms
+  "Time budget for one context provider (§DP-5; §9 table). A provider that
+   exceeds it is stopped, and a `required_for_safety` one fails the run closed."
+  500)
+
+(def context-provider-max-chars
+  "Maximum characters of one provider tail block (§DP-5; §9 table)."
+  2000)
+
 ;; ---- Sandbox limits (SB-4) ----
 
 (def sandbox-read-buffer-size

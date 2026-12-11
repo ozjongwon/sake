@@ -390,7 +390,7 @@
 (defn make-narrowing-stack
   "Create a narrowing stack with the given baseline active tools (§DP-6)."
   [baseline-tools]
-  {:frames (vec [baseline-tools])})
+  {:frames [(set baseline-tools)]})
 
 (defn active-tools
   "Return the currently active tool set (top of stack)."
@@ -399,10 +399,13 @@
 
 (defn push-frame
   "Push a narrowing frame: intersect allowed-tools with current active set
-   (§DP-6). Never widens beyond the parent baseline."
+   (§DP-6). Never widens beyond the parent baseline.
+
+   Both sides are coerced to sets: a declaration arriving as a vector is still a
+   declaration, and a crash here would be a confusing way to fail closed."
   [stack allowed-tools]
-  (let [current (active-tools stack)
-        narrowed (set/intersection current allowed-tools)]
+  (let [current (set (active-tools stack))
+        narrowed (set/intersection current (set allowed-tools))]
     (assoc stack :frames (conj (:frames stack) narrowed))))
 
 (defn pop-frame
