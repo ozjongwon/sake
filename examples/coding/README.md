@@ -83,6 +83,41 @@ user=> result
 user=> (:status rs)
 :sake.run/COMPLETED
 
+## Running via CIDER nREPL
+
+Start an nREPL server with CIDER middleware:
+
+```bash
+cd /home/jc/Work/moca
+
+clojure -M:nrepl
+```
+
+This starts an nREPL server on port 7888 with `cider.nrepl/cider-nrepl-handler` and `cider.pprint/pprint-middleware`.
+
+In Emacs/CIDER:
+
+```elisp
+M-x cider-connect
+;; Host: 127.0.0.1, Port: 7888
+```
+
+Or `M-x cider-jack-in` if you want CIDER to manage the process.
+
+Once connected, the `user` namespace auto-loads with helper functions:
+
+```clojure
+user=> (coding-agent "Write hello.py that prints hello world")
+[LLM] calling deepseek-chat (15s timeout)...
+;=> {:result "I created hello.py...", :run-state #sake.types.RunState{...}, :context [...]}}
+
+user=> (coding-agent)  ; interactive multi-turn loop
+SAKE Coding Agent — Interactive Mode
+...
+
+user=> (coding-turn "Add goodbye function" ctx)  ; multi-turn with existing ctx
+```
+
 ## Multi-turn from REPL (context accumulates)
 
 ```clojure
