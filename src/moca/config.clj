@@ -144,6 +144,18 @@
    default applies."
   nil)
 
+;; ---- Sensitivity egress (CF-3) ----
+
+(def external-max-sensitivity
+  "Maximum sensitivity allowed to leave the harness (§CF-3).
+
+   Items at or above this label destined for external models, external sinks
+   (EXTERNAL_EFFECT), unapproved sub-agents, or non-compliant log/offload
+   targets are Deny'd, Ask-escalated with sensitivity disclosure (PM-4), or
+   scrubbed before transfer. Default INTERNAL means anything above PUBLIC
+   requires explicit handling at the egress boundary."
+  :moca.sensitivity/INTERNAL)
+
 (def memory-sliding-ttl-ms
   "How long a memory record survives since it was last retrieved (§MM-6).
 

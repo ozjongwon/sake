@@ -3,7 +3,8 @@
    Guardrails are boundary checks that declare their violation action.
    Permissions evaluate tool risk, target, data flow, sensitivity, and mode
    to produce Allow / Ask / Deny decisions."
-  (:require [moca.types :as types]))
+  (:require [moca.config :as cfg]
+            [moca.types :as types]))
 
 ;; ---- Decision outcomes ----
 
@@ -154,6 +155,15 @@
     ;; PM-1: Deny for hard policy/confidentiality is not overridable by any mode
     hard-policy?
     (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/HARD_POLICY])
+
+    ;; CF-3: items above external_max_sensitivity destined for external sinks
+    ;; are denied at the egress boundary — a hard confidentiality boundary
+    ;; that no mode or approval may override (PM-1).
+    (and (contains? external-sink-risks risk)
+         (> (types/sensitivity-rank sensitivity-level)
+            (types/sensitivity-rank cfg/external-max-sensitivity)))
+    (decision :effect :moca.decision/DENY
+              :reason-codes [:moca.guardrail/CF3_EGRESS])
 
     ;; ID-2: tenant isolation — the caller's tenant must match the resource's tenant.
     ;; When both are stated and differ, the call targets another tenant's data.

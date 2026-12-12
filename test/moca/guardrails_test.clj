@@ -226,3 +226,54 @@
                                :side-effecting? true
                                :field-taint-state {:path #{"source-1"}})]
     (t/is (= :moca.decision/DENY (:effect decision)))))
+
+;; ---- CF-3: egress and model-boundary enforcement ----
+
+(t/deftest cf-3-external-sink-above-threshold-is-denied
+  (t/testing "CF-3: external sink at or above external_max_sensitivity is denied"
+    (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/EDIT
+                                 {:tool "send-email" :target "ops@corp.com"}
+                                 []
+                                 :side-effecting? true
+                                 :sensitivity-level :moca.sensitivity/CONFIDENTIAL)]
+      (t/is (= :moca.decision/DENY (:effect decision)))
+      (t/is (some #{:moca.guardrail/CF3_EGRESS}
+                  (:reason-codes decision))
+            "the denial names the confidentiality egress boundary"))))
+
+(t/deftest cf-3-write-risk-above-threshold-is-denied
+  (t/testing "CF-3: WRITE risk to external sink above threshold is denied"
+    (let [decision (gr/authorize :moca.tool/WRITE :moca.mode/EDIT
+                                 {:tool "web-hook" :target "https://example.com/hook"}
+                                 []
+                                 :side-effecting? true
+                                 :sensitivity-level :moca.sensitivity/RESTRICTED_PHI_PII)]
+      (t/is (= :moca.decision/DENY (:effect decision)))
+      (t/is (some #{:moca.guardrail/CF3_EGRESS} (:reason-codes decision))))))
+
+(t/deftest cf-3-below-threshold-not-blocked-by-cf3
+  (t/testing "CF-3: external sink below external_max_sensitivity is not blocked by CF-3"
+    (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/EDIT
+                                 {:tool "send-email" :target "ops@corp.com"}
+                                 []
+                                 :side-effecting? true
+                                 :sensitivity-level :moca.sensitivity/INTERNAL)]
+      (t/is (not (some #{:moca.guardrail/CF3_EGRESS}
+                       (:reason-codes decision)))))))
+
+(t/deftest cf-3-read-only-not-external-sink
+  (t/testing "CF-3: READ_ONLY is not an external sink risk, CF-3 does not apply"
+    (let [decision (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                                 {:tool "chart-reader" :target "patient/1"}
+                                 []
+                                 :sensitivity-level :moca.sensitivity/RESTRICTED_PHI_PII)]
+      (t/is (= :moca.decision/ALLOW (:effect decision))))))
+
+(t/deftest cf-3-deny-not-overridable-by-bypass
+  (t/testing "CF-3: Deny for confidentiality egress is not overridable by Bypass mode"
+    (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/BYPASS
+                                 {:tool "send-email" :target "ops@corp.com"}
+                                 []
+                                 :side-effecting? true
+                                 :sensitivity-level :moca.sensitivity/CONFIDENTIAL)]
+      (t/is (= :moca.decision/DENY (:effect decision))))))
