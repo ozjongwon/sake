@@ -204,9 +204,11 @@
     :sake.trust/UNTRUSTED))
 
 (defn- cap-external [content]
-  (if (> (count content) cfg/max-external-content-chars)
-    (str (subs content 0 cfg/max-external-content-chars) cfg/truncation-marker)
-    content))
+  (if (nil? content)
+    ""
+    (if (> (count content) cfg/max-external-content-chars)
+      (str (subs content 0 cfg/max-external-content-chars) cfg/truncation-marker)
+      content)))
 
 ;; ---- Escape external content ----
 
@@ -222,7 +224,9 @@
    `Matcher.replaceAll` treats a backslash in the replacement as an escape, so
    an earlier version silently deleted newlines instead of escaping them."
   [content]
-  (str/escape content {\& "&amp;" \< "&lt;"}))
+  (if (nil? content)
+    ""
+    (str/escape content {\& "&amp;" \< "&lt;"})))
 
 ;; ---- Public API for context item creation ----
 
