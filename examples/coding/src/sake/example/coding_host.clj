@@ -190,8 +190,15 @@
 ;; ---- Main run loop ----
 
 (defn run-agent
-  "Run the coding agent until a terminal state is reached.
-   Returns [result rs ctx] so a multi-turn caller can carry context forward."
+  "Run the coding agent until a terminal state or an ASK pause is reached.
+   Returns [result rs ctx]:
+     - result: :sake.loop/ASKED (paused for approval), :sake.loop/DENIED,
+       :sake.loop/REJECTED, :sake.loop/BLOCKED, or a final answer string.
+     - rs: final RunState.
+     - ctx: accumulated context (for multi-turn continuation).
+   On ASK, returns immediately — the caller decides whether to continue.
+   Safety: stops after :max-llm-calls process-turn calls to prevent
+   infinite loops when the LLM keeps returning tool calls."
   [initial-items run-id principal tenant & {:keys [config]
                                             :or {config default-config}}]
   (let [rs (initial-rs run-id principal tenant)
@@ -201,32 +208,36 @@
                :append-result append-result
                :compact (fn [_1 _2 _3] _1)
                :summarize (fn [_1 _2] "")
-               :memory-store nil}]
+               :memory-store nil}
+        max-calls (or (:max-llm-calls config) 5)]
     (loop [ctx (vec initial-items)
-           rs rs]
-      (let [{:keys [ctx rs result stopped?]}
-            (core-loop/process-turn ctx rs config seams)]
-        (if stopped?
-          [result rs ctx]
-          (case result
-            :sake.loop/ASKED
-            (let [ask-result (handle-ask ctx rs result)]
-              (if (:ok? ask-result)
-                (recur ctx (:rs ask-result))
-                [result (:rs ask-result) ctx]))
-            :sake.loop/DENIED
-            (do
-              (println "Call denied by policy.")
-              (recur ctx rs))
-            :sake.loop/REJECTED
-            (do
-              (println "Call rejected: invalid.")
-              (recur ctx rs))
-            :sake.loop/BLOCKED
-            (do
-              (println "Call blocked.")
-              (recur ctx rs))
-            (recur ctx rs)))))))
+           rs rs
+           calls 0]
+      (if (>= calls max-calls)
+        [:max-calls-reached rs ctx]
+        (let [{:keys [ctx rs result stopped?]}
+              (core-loop/process-turn ctx rs config seams)]
+          (if stopped?
+            [result rs ctx]
+            (case result
+              :sake.loop/ASKED
+              (let [ask-result (handle-ask ctx rs result)]
+                (if (:ok? ask-result)
+                  [result (:rs ask-result) ctx]   ; RETURN — paused, caller decides next
+                  [result (:rs ask-result) ctx])) ; denied — return, caller decides
+              :sake.loop/DENIED
+              (do
+                (println "Call denied by policy.")
+                (recur ctx rs (inc calls)))
+              :sake.loop/REJECTED
+              (do
+                (println "Call rejected: invalid.")
+                (recur ctx rs (inc calls)))
+              :sake.loop/BLOCKED
+              (do
+                (println "Call blocked.")
+                (recur ctx rs (inc calls)))
+              (recur ctx rs (inc calls)))))))))
 
 ;; ---- Public API ----
 
@@ -262,7 +273,9 @@
 
 (defn interactive-main
   "Interactive multi-turn loop: read user prompt, run agent, print result, repeat.
-   Context accumulates across turns so the agent remembers prior tool results."
+   Context accumulates across turns so the agent remembers prior tool results.
+   When run-agent returns :sake.loop/ASKED (paused for approval), the loop
+   prints a message and waits for the next user input."
   []
   (println "SAKE Coding Agent — Interactive Mode")
   (println "Type your request, or 'quit' / 'exit' / Ctrl-D to stop.")
@@ -289,4 +302,10 @@
                                               "user"
                                               "default")]
           (println "\nAgent: " result)
+          (cond
+            (= result :sake.loop/ASKED)
+            (println "(run paused — type your next message to continue)")
+            (= result :max-calls-reached)
+            (println "(max LLM calls reached — type your next message to continue)")
+            :else nil)
           (recur new-ctx run-id))))))
