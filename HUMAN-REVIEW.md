@@ -2,9 +2,10 @@
 
 ## Status
 
-**All three issues implemented, tested, and verified.**
-Full suite: **392 tests, 1192 assertions, 0 failures, 0 errors, ~13s.**
-clj-kondo: 0 errors on all 8 changed files.
+**All three issues implemented, tested, and verified.** G3 (`write_file`)
+implemented, tested, and verified separately.
+Full suite: **399 tests / 1208 assertions / 0 failures / 0 errors.**
+clj-kondo: 0 errors on all changed files.
 
 ## Files changed (8, uncommitted)
 
@@ -102,7 +103,6 @@ If `revalidation-required` throws, the run aborts with `:moca.run/ABORTED`.
 
 ## Not in scope (deferred)
 
-- G3 (Stage 4 exit: first real side-effecting tool, approvals)
 - Pushing uncommitted files — you said not to put them under git control
 
 ## Decision log
@@ -118,3 +118,57 @@ If `revalidation-required` throws, the run aborts with `:moca.run/ABORTED`.
 | Re-validation response | `:moca.loop/ASKED`, at most once per record per run |
 | Re-validation notice content | Record id only (UNTRUSTED tail entry) |
 | Re-validation check failure | Aborts run (fail closed) |
+
+## G3 — First side-effecting tool: `write_file` (ticket #83)
+
+### Status
+
+**Implemented, tested, and verified.**
+Full suite: **399 tests / 1208 assertions / 0 failures / 0 errors.**
+clj-kondo: 0 errors on changed files. Pushed to `origin/main` as commit `f8f3242`.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `src/moca/tools.clj` | Added `write-file-tool` constructor (§TL-1, TB-2, TB-3, OF-1–OF-6) |
+| `test/moca/tools_test.clj` | 7 new tests (risk, operation, idempotency, schema, scopes, pipeline execution, redaction) |
+
+### What needs your review
+
+**1. `write_file` risk level — `:moca.tool/WRITE`**
+
+Deliberately *not* `:moca.tool/DESTRUCTIVE` or `:moca.tool/EXTERNAL_EFFECT`, both of which G3 keeps blocked against real systems. `write_file` writes only inside the bwrap sandbox workspace+scratch.
+
+**Question:** Is WRITE-risk the right tier for the first real side-effecting tool, or should it start more constrained (e.g., a new `:moca.tool/CONTAINED_WRITE` tier)?
+
+**2. Approval model — Ask by default (PM-5 remembered approval)**
+
+Defaults to `Ask`, not `Allow`. The approval tuple is scoped to `[principal, :write, :write_file, target-path]`, expires, and is single-use. Plan mode → Deny; tainted sink → Ask; resource outside grants → Deny; Bypass needs verified-sandbox preflight.
+
+**Question:** Is Ask-by-default the right stance, or should `write_file` be Allow for a pre-approved workspace path (still gated by PM-5 scope)?
+
+**3. Scope grant — `[:write :*]` (ID-4)**
+
+The tool declares `scopes #{[:write :*]}` — any write target under the wildcard resource. The actual enforcement (whether `[operation resource]` is covered by a caller's grant) happens in `guardrails/authorize` at dispatch time.
+
+**Question:** Is `:*` too permissive for a declaration, or is that correctly the kernel's seam (declaration = capability, authorization = policy)?
+
+### Verification
+
+- clj-kondo: 0 errors on changed files (pre-existing unused-binding warnings in test lambdas only)
+- Full suite: 399 tests / 1208 assertions / 0 failures / 0 errors
+- No editor diagnostics
+
+### Decision log (additions)
+
+| Decision | Choice |
+|---|---|
+| First side-effecting tool | `write_file` (`f8f3242`, ticket #83) |
+| Risk tier | `:moca.tool/WRITE` |
+| Idempotency | `:full` — CK-5 deterministic key |
+| Approval default | Ask (PM-5 remembered approval, scoped tuple) |
+| Plan mode | Deny (PM-2, read-only) |
+| Tainted sink | Ask (PM-3, every mode including Bypass) |
+| Bypass preflight | Verified-sandbox required (`guardrails/preflight`) |
+| Evidence | Comment posted on #83 from body file |
