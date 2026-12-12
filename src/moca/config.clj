@@ -156,6 +156,17 @@
    requires explicit handling at the egress boundary."
   :moca.sensitivity/INTERNAL)
 
+;; ---- Sensitivity declassification (CF-4) ----
+
+(def declassification-fn
+  "Approved sensitivity declassifier (§CF-4).
+
+   A fn from content to redacted content, applied only when lowering a
+   sensitivity label. Must be deterministic/approved redaction code — never an
+   LLM summary. When nil, no declassification is permitted: `sensitivity/declassify`
+   returns nil and the label stays unchanged."
+  nil)
+
 (def memory-sliding-ttl-ms
   "How long a memory record survives since it was last retrieved (§MM-6).
 

@@ -1,7 +1,9 @@
 (ns moca.sensitivity
-  "Sensitivity levels (§5, §CF-1, §CF-2 of docs/ARCHITECTURE.md).
+  "Sensitivity levels (§5, §CF-1, §CF-2, §CF-4 of docs/ARCHITECTURE.md).
    Monotonic confidentiality labels: PUBLIC < INTERNAL < CONFIDENTIAL < RESTRICTED_PHI_PII."
-  (:require [moca.config :as cfg]))
+  (:require [moca.audit :as audit]
+            [moca.config :as cfg]
+            [moca.types :as types]))
 
 (def sensitivity-levels
   {:moca.sensitivity/PUBLIC 0
@@ -33,3 +35,34 @@
         (when (contains? sensitivity-levels label)
           label))
       (catch Throwable _ nil))))
+
+(defn declassify
+  "Lower a sensitivity label via an approved redaction declassifier (§CF-4).
+
+   `auditor` writes a synchronous SENSITIVITY_TRANSITION audit record
+   (§EV-3) before the label is allowed to change. Returns the new (lowered)
+   label on success, or nil when declassification is not permitted:
+
+   - no `cfg/declassification-fn` is configured,
+   - `to-level` is not strictly lower than `from-level` (raising or
+     maintaining sensitivity is not declassification),
+   - the declassifier throws (fail closed — no silent declassification),
+   - the audit write fails (fail closed).
+
+   Only deterministic/approved redaction code may declassify — never an LLM
+   summary (§CF-4)."
+  [auditor from-level to-level content]
+  (when-let [declassifier cfg/declassification-fn]
+    (when (< (types/sensitivity-rank to-level)
+             (types/sensitivity-rank from-level))
+      (try
+        (let [redacted (declassifier content)]
+          (when redacted
+            (let [record (audit/record :event-type :moca.event/SENSITIVITY_TRANSITION
+                                       :max-sensitivity to-level
+                                       :details {:from from-level :to to-level})]
+              (try
+                (audit/write-ahead! auditor record)
+                to-level
+                (catch Throwable _ nil)))))
+        (catch Throwable _ nil)))))

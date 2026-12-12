@@ -224,3 +224,57 @@
           [result rs] (loop/run-harness ctx loop-rs loop-config seams)]
       (t/is (= :moca.sensitivity/PUBLIC
                (:final-response-sensitivity rs))))))
+
+;; ---- CF-4: explicit declassification only ----
+
+(t/deftest cf-4-declassify-returns-nil-when-no-declassifier
+  (t/testing "CF-4: with no approved declassifier, declassify returns nil"
+    (t/is (nil? (sensitivity/declassify
+                 (audit/make-auditor :store (audit/memory-store))
+                 :moca.sensitivity/CONFIDENTIAL
+                 :moca.sensitivity/INTERNAL
+                 "content")))))
+
+(t/deftest cf-4-declassify-through-approved-redaction
+  (t/testing "CF-4: declassification through approved redaction lowers sensitivity and audits synchronously"
+    (with-redefs [cfg/declassification-fn (fn [c] c)]
+      (let [audit-store (audit/memory-store)
+            auditor    (audit/make-auditor :store audit-store)
+            result     (sensitivity/declassify auditor
+                                               :moca.sensitivity/CONFIDENTIAL
+                                               :moca.sensitivity/INTERNAL
+                                               "ssn=123-45-6789")]
+        (t/is (= :moca.sensitivity/INTERNAL result))
+        (t/is (= 1 (count (audit/entries audit-store))))
+        (t/is (= :moca.event/SENSITIVITY_TRANSITION
+                 (:event_type (first (audit/entries audit-store))))
+              "SENSITIVITY_TRANSITION audit event recorded (EV-3)")))))
+
+(t/deftest cf-4-declassify-rejects-non-lowering
+  (t/testing "CF-4: declassify refuses to raise or maintain sensitivity"
+    (with-redefs [cfg/declassification-fn (fn [c] c)]
+      (let [auditor (audit/make-auditor :store (audit/memory-store))]
+        (t/is (nil? (sensitivity/declassify auditor
+                                            :moca.sensitivity/INTERNAL
+                                            :moca.sensitivity/CONFIDENTIAL
+                                            "content"))
+              "raising sensitivity is not declassification")
+        (t/is (nil? (sensitivity/declassify auditor
+                                            :moca.sensitivity/INTERNAL
+                                            :moca.sensitivity/INTERNAL
+                                            "content"))
+              "maintaining sensitivity is not declassification")))))
+
+(t/deftest cf-4-declassify-fails-closed-when-audit-write-fails
+  (t/testing "CF-4: a failed audit write blocks declassification (fail closed)"
+    (with-redefs [cfg/declassification-fn (fn [c] c)]
+      (let [broken-store (reify audit/AuditStore
+                           (append! [_ _] (throw (ex-info "disk full" {})))
+                           (entries [_] [])
+                           (entries-for-run [_ _] []))
+            broken-auditor (audit/make-auditor :store broken-store)]
+        (t/is (nil? (sensitivity/declassify broken-auditor
+                                            :moca.sensitivity/RESTRICTED_PHI_PII
+                                            :moca.sensitivity/INTERNAL
+                                            "content"))
+              "declassification does not proceed when audit write fails")))))
