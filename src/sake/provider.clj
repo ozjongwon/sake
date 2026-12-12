@@ -13,9 +13,9 @@
 (def ^:private nvidia-api-url "https://integrate.api.nvidia.com/v1/chat/completions")
 (def ^:private deepseek-model-name "deepseek-chat")
 (def ^:private deepseek-api-url "https://api.deepseek.com/v1/chat/completions")
-(def ^:private max-retries 3)
-(def ^:private curl-connect-timeout-ms 10000)
-(def ^:private curl-max-time-ms 30000)
+(def ^:private max-retries 1)
+(def ^:private curl-connect-timeout-ms 5000)
+(def ^:private curl-max-time-ms 15000)
 
 (defn- nvidia-api-key []
   (or (System/getenv "NVIDIA_API_KEY")
@@ -134,6 +134,7 @@
 
 (defn complete-deepseek [prompt]
   "Send `prompt` to the DeepSeek model and return the response text string."
+  (println "\n[LLM] calling deepseek-chat (15s timeout)...")
   (let [payload (build-payload deepseek-model-name prompt)
         response (http-post-with-retry (deepseek-api-key)
                                        deepseek-api-url
