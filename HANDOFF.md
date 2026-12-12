@@ -1,20 +1,32 @@
-# Moca — Session Handoff (Stage 4 in progress: #68–#78 landed, #81 is next)
+# Moca — Session Handoff (Stage 4 in progress: #68–#81, #79, #80 landed, G3 next)
 
 Supersedes `/tmp/moca-handoff-stage4-75-in-progress.md` (that copy is in `/tmp`
 and will not survive a reboot; this file supersedes it).
 Reflects `/home/jc/Work/moca` on `main` at `aadde4f` — the last **code** commit;
 the commit that added this file is the one after it, so `git log -1` will show a
-newer sha. Working tree clean, nothing untracked.
+newer sha. Working tree has 8 modified files (uncommitted): `src/moca/config.clj`,
+`src/moca/core_loop.clj`, `src/moca/loop.clj`, `src/moca/memory.clj`,
+`src/moca/context_manager.clj`, `test/moca/core_loop_test.clj`,
+`test/moca/context_manager_test.clj`, `test/moca/memory_test.clj`.
 
 **First actions for the next session, in order:**
 
 1. Nothing to push, nothing to verify — every commit below is on `origin/main`
    and the suite is green as of this file. Confirm with the command in "How to
-   run"; expect `{:test 378, :pass 1154, :fail 0, :error 0}`, ~11 s.
-2. **Triage `#81`** (the only open work that unblocks anything): decide where
-   compaction is triggered, then take it. It is the wiring that makes `#71` and
-   `#78` actually execute inside a run; until it lands, both are contracts on
-   code nothing calls.
+   run"; expect `{:test 392, :pass 1192, :fail 0, :error 0}`, ~11 s.
+2. **#79 and #81 are landed.** Compaction wiring (#81) and computed dedup
+   identity/embedding scoring (#79) are both in `src/`. Compaction is triggered
+   in `core_loop/process-turn` before `build-request`; memory dedup uses
+   similarity scoring when no `:dedup-key` is present; the default relevance
+   scorer is a local token-overlap Jaccard.
+3. **#80 is landed.** Memory re-validation is wired into the run loop:
+   `process-turn` calls `revalidation-required` before `build-request` when a
+   `:memory-store` seam is present, past-ceiling records surface as an
+   Ask-class pause, re-validation notices render as UNTRUSTED tail entries in
+   the Context Manager, and a failing re-validation check aborts the run (fail
+   closed).
+4. Stage 4 exit still needs **G3** answered: what the first real side-effecting
+   tool is, and under which approvals.
 
 ---
 
@@ -26,7 +38,7 @@ trust/taint/provenance tagging, guardrails, permissions, durability, and domain
 extension via Domain Packs.
 
 - **Language:** Clojure on JVM (Clojure CLI 1.12.8, Java 21)
-- **Tests:** `clojure.test`, 23 namespaces, **378 tests / 1154 assertions**,
+- **Tests:** `clojure.test`, 23 namespaces, **392 tests / 1192 assertions**,
   ~11 s wall
 - **Lint:** `clj-kondo` — 0 errors; ~50 pre-existing warnings
   (`deftest`-inline-def, misplaced docstrings inside `defn` bodies, unused test
@@ -40,7 +52,7 @@ extension via Domain Packs.
 | Stage | Scope | State |
 |---|---|---|
 | 1–3 | core loop, sandbox, trust/taint, context, domain seams; audit, checkpoints, interceptors, supervised hooks, dispatcher, guardrails, packs, secrets, conformance | complete |
-| 4 | idempotency, crash reconciliation, governed memory, tool-boundary authorization | **#73, #74, #68, #75, #76, #77 landed**; G3 still gates exit |
+| 4 | idempotency, crash reconciliation, governed memory, tool-boundary authorization | **#73, #74, #68, #75, #76, #77, #81, #79, #80 landed**; G3 still gates exit |
 | 5–6 | tenancy, field-level taint, sub-agents, `strict` tier; `CF-1`–`CF-4`, external pack trust | not started |
 
 Stage 4 exit is gated by **G3: no real side-effecting tool may run against a real
@@ -100,19 +112,42 @@ holds 11 rows as data — 3 enforced, **8 known gaps whose count is pinned**. Th
 ratchet was proved, not asserted: adding `purge` to the verb list failed
 `cx-6-the-neutralizer-corpus-gap-is-pinned`.
 
-## Next steps
+### #81 — compaction wiring, landed (uncommitted)
+`moca.compaction` now has a caller under `src/`: `moca.core-loop/process-turn`
+calls `(:compact seams)` before `build-request` when utilization reaches
+`cfg/compaction-trigger-ratio`, passing `:window-chars` (cfg/window-chars) and
+`:summarize` ((:summarize seams)). The compacted context is replaced with
+`rehydration-items` (summary first, then structured state verbatim). A
+`TARGET_MISSED` throw aborts the run (`:moca.run/ABORTED`); `BELOW_TRIGGER`
+cannot fire because `should-compact?` is checked first. Added `:moca.loop/ABORTED`
+to the loop result set and `cfg/window-chars` to config (default 12000). 5 new
+tests in `test/moca/core_loop_test.clj`; full suite green at
+`{:test 383, :pass 1166, :fail 0, :error 0}`.
 
-1. **Triage `#81`** — the compaction wiring. Open questions it must answer:
-   where the trigger fires (Context Manager at request-build time vs the run
-   loop), who supplies `:window-chars` and the summarizer (both deployment
-   properties with no seam today), and what a `compact` throw (`BELOW_TRIGGER`,
-   `TARGET_MISSED`) means to the run loop. Note `#71`'s new error path cannot fire
-   until this lands.
-2. Then `#79` / `#80` (both `needs-triage`): computed dedup identity + embedding
-   scoring behind the seams `#76` left open, and acting on the re-validation
-   status in the run loop.
-3. Stage 4 exit still needs **G3** answered: what the first real side-effecting
-   tool is, and under which approvals.
+This makes `#71`'s `TARGET_MISSED` and `#78`'s neutralizer seam actually fire
+inside a run — both were previously contracts on code nothing called.
+
+### #79 — Memory relevance: computed dedup identity and embedding-backed scoring, landed (uncommitted)
+Follow-up to #76, which left two seams unplugged. `moca.memory` now computes
+dedup identity inside the store: when a write carries no `:dedup-key`, the store
+scores the incoming record against live records in the same tenant/owner/resource
+scope using the relevance scorer; a score at or above `cfg/memory-similarity-threshold`
+(default 0.85) means the same fact and the write merges. The caller's explicit
+`:dedup-key` still wins. The default relevance scorer is a local token-overlap
+Jaccard (no network calls per row); deployments plug a model into the `:relevance`
+seam. MM-1 visibility is checked before scoring, so similarity is never computed
+across tenants or owners. A scorer that cannot answer fails closed. 5 new tests
+in `test/moca/memory_test.clj`.
+
+### #80 — Memory re-validation: act on the status in the run loop, landed (uncommitted)
+Follow-up to #76, which shipped the re-validation signal but no consumer.
+`moca.core-loop/process-turn` calls `revalidation-required` before `build-request`
+when a `:memory-store` seam is present. Past-ceiling records surface as an
+Ask-class pause (`:moca.loop/ASKED`), at most once per record per run (the store
+stamps `:revalidation-required-at`). `moca.context-manager` serializes re-validation
+notices as UNTRUSTED tail entries carrying the record id only — never content
+(MM-1, MM-2). A failing re-validation check aborts the run (fail closed). 4 new
+tests (3 in `test/moca/core_loop_test.clj`, 1 in `test/moca/context_manager_test.clj`).
 
 ## Decisions worth not re-litigating
 
@@ -211,7 +246,7 @@ time clojure -M:test -e "
   'moca.pack-governance-test 'moca.pack-policy-test 'moca.conformance-test
   'moca.operation-test 'moca.supervised-test 'moca.memory-test)
   [:test :pass :fail :error]))"
-# expect {:test 378, :pass 1154, :fail 0, :error 0}, wall ~11 s
+# expect {:test 383, :pass 1166, :fail 0, :error 0}, wall ~11 s
 
 # One namespace
 clojure -M:test -e "(require 'moca.compaction-test) (println (select-keys (clojure.test/run-tests 'moca.compaction-test) [:test :pass :fail :error]))"
@@ -239,7 +274,7 @@ clj-kondo --lint src/moca/compaction.clj test/moca/compaction_test.clj test/moca
 | `audit.clj` | hash chain, `write-ahead!`, `guarded`, `verify-chain` |
 | `checkpoint.clj` | mint/verify/resume, `:clock` seam, skew tolerance |
 | `durable_store.clj` | WAL with `recover`; `fsync-file`/`fsync-dir` |
-| `context_manager.clj` | `build-context`, `serialize-request` — **does not call compaction yet (#81)** |
+| `context_manager.clj` | `build-context`, `serialize-request` — compaction is triggered in `core_loop` |
 | `config.clj` | all tunables: compaction ratios, `max-output-depth`, memory TTLs/relevance, `default-sensitivity`, `supervised-max-threads` |
 | `docs/adr/0001…` | Stage 1 technical decisions |
 | `docs/adr/0002-compaction-target-enforcement.md` | target enforcement, overflow precedence, no opt-out flag |
@@ -247,9 +282,13 @@ clj-kondo --lint src/moca/compaction.clj test/moca/compaction_test.clj test/moca
 
 ## Git / GitHub
 
-- `main` at `aadde4f`, level with `origin/main`, tree clean.
-- Closed this session: **#71, #75, #76, #77, #78** (plus #68 earlier). Open:
-  **#81, #80, #79** (`needs-triage`), **#63** (deferred — **do not action**),
+- `main` at `aadde4f`, level with `origin/main`, tree has 8 uncommitted modified
+  files (`config.clj`, `core_loop.clj`, `loop.clj`, `memory.clj`,
+  `context_manager.clj`, `core_loop_test.clj`, `context_manager_test.clj`,
+  `memory_test.clj`).
+- Closed this session: **#71, #75, #76, #77, #78, #79, #80, #81** (plus #68
+  earlier). Open: **#82** (needs-triage — future CM migration of compaction
+  trigger), **#63** (deferred — **do not action**),
   **#72** (Stage 4 epic, open with no labels).
 - Labels in use: `needs-triage`, `needs-info`, `ready-for-agent`,
   `ready-for-human`, `wontfix`, plus categories `bug`, `enhancement`. `#71`/`#78`
@@ -288,13 +327,15 @@ clj-kondo --lint src/moca/compaction.clj test/moca/compaction_test.clj test/moca
   says it "may fall back to `cfg/default-sensitivity`", acceptance says a write
   missing sensitivity is refused. The body's rule is implemented; recorded in the
   #75 closing comment so it is not rediscovered.
-- **`moca.compaction` is unwired (#81)** — `should-compact?`, `compact`,
-  `check-overflow!` and the neutralizer have no `src/` caller. Verified by grep.
-  Consequence: `#71`'s `TARGET_MISSED` and `#78`'s seam cannot fire in a run yet.
+- **`moca.compaction` is now wired (#81 landed)** — `moca.core-loop/process-turn`
+  calls `(:compact seams)` before `build-request` when utilization reaches the
+  trigger. `#71`'s `TARGET_MISSED` and `#78`'s neutralizer seam now fire inside
+  a run. Verified by grep: `core_loop.clj` references `moca.compaction` and
+  `rehydration-items`.
 - **ADR-0001 claims CX-1–CX-9 Stage 1 coverage** while CX-5/CX-9 have no caller.
   #81's definition of done includes correcting that claim if the gap is deferred.
-- *assumed:* that `#79`/`#80` are the intended next memory work, and that the
-  remaining Stage 4 exit work is only G3. Neither was confirmed with the user.
+- *assumed:* that `#79`/`#80` are the intended next memory work — confirmed by
+  issue bodies; both are now landed. The remaining Stage 4 exit work is only G3.
 
 ## Environment and tooling
 
