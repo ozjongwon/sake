@@ -274,3 +274,98 @@
       (t/is (= cp/model-limit-utilization
                (cp/check-overflow! cp/model-limit-utilization))
             "exactly full still fits; the limit is the window"))))
+
+;; ---- CX-5: the target ratio is enforced (#71) ----
+
+(def ^:private above-target-chars
+  "Half the window: above the 35% target and still inside the window, which is
+   the band a compaction can quietly loop in — above the trigger, but never
+   large enough to trip §CX-9."
+  (quot window 2))
+
+(defn- scripted-summarizer
+  "Answers with each of `responses` in turn (repeating the last), recording every
+   request so a test can see what the retry was told."
+  [responses requests]
+  (fn [request]
+    (swap! requests conj request)
+    (nth responses (min (dec (count @requests)) (dec (count responses))))))
+
+(t/deftest cx-5-a-summary-above-the-target-is-re-summarized-once
+  (let [requests (atom [])
+        long-summary (apply str (repeat above-target-chars "x"))
+        short-summary (apply str (repeat 1000 "y"))
+        result (cp/compact {:items [(item "a long history of turns")]}
+                           at-trigger
+                           {:window-chars window
+                            :summarize (scripted-summarizer
+                                        [long-summary short-summary] requests)})]
+    (t/is (= 2 (count @requests))
+          "a summary that misses the target is re-summarized exactly once")
+    (t/is (= 2 (:summarize-attempts result))
+          "and the result says so rather than leaving it to be inferred")
+    (t/is (= short-summary (:summary result))
+          "the attempt that reaches the target is the one kept")
+    (t/is (< (:post-utilization result) cfg/compaction-target-ratio)
+          "so the compaction now meets the target it claims to aim at")
+    (t/is (= (long (* cfg/compaction-target-ratio window))
+             (:target-chars (first @requests)))
+          "the summarizer is told the budget the target implies")
+    (t/is (= (first @requests) (second @requests))
+          "the retry asks for the same budget, not one invented for it")))
+
+(t/deftest cx-5-a-summary-that-misses-its-target-fails-closed
+  (let [long-summary (apply str (repeat above-target-chars "x"))
+        ex (try
+             (cp/compact {:items [(item "a long history of turns")]}
+                         at-trigger
+                         {:window-chars window
+                          :summarize (fn [_] long-summary)})
+             (catch clojure.lang.ExceptionInfo e e))]
+    (t/is (some? ex)
+          "a compaction that cannot reach its target stops the run")
+    (t/is (= :moca.compaction/TARGET_MISSED (:type (ex-data ex)))
+          "with a type distinguishable from overflow")
+    (t/is (= 0.5 (:post-utilization (ex-data ex)))
+          "and the measurement that failed, so the cause is not guesswork")
+    (t/is (= cfg/compaction-target-ratio (:target-ratio (ex-data ex))))))
+
+(t/deftest cx-5-a-compaction-without-a-window-cannot-miss-its-target
+  (let [requests (atom [])
+        result (cp/compact {:items [(item "a long history of turns")]}
+                           at-trigger
+                           {:summarize (scripted-summarizer
+                                        [(apply str (repeat 90000 "x"))] requests)})]
+    (t/is (= 1 (count @requests))
+          "no window means nothing to measure, so no retry and no throw")
+    (t/is (= 1 (:summarize-attempts result)))
+    (t/is (nil? (:post-utilization result)))
+    (t/is (not (contains? (first @requests) :target-chars))
+          "a budget nobody measured is not handed to the summarizer")))
+
+(t/deftest cx-5-a-compaction-that-meets-its-target-does-not-re-trigger
+  (let [result (cp/compact {:items [(item "a long history of turns")]}
+                           at-trigger
+                           {:window-chars window :summarize (fn [_] "brief")})]
+    (t/is (false? (cp/should-compact? (:post-utilization result)))
+          "the next turn must not compact again, which is what the target is for")))
+
+(t/deftest cx-5-overflow-takes-precedence-over-the-target
+  (let [uncompressible (apply str (repeat 12000 "x"))
+        result (cp/compact {:items [(item uncompressible :role :constraints)]}
+                           at-trigger
+                           {:window-chars window :summarize (fn [_] "")})]
+    (t/is (true? (:overflow? result))
+          "a result that still exceeds the window is CX-9's failure, not the target's")
+    (t/is (= 1.2 (:post-utilization result)))
+    (t/is (thrown? clojure.lang.ExceptionInfo
+                   (cp/check-overflow! (:post-utilization result)))
+          "so the caller's overflow path stays reachable; a target throw would mask it")))
+
+(t/deftest cx-5-check-target!
+  (t/is (= cfg/compaction-target-ratio (cp/check-target! cfg/compaction-target-ratio))
+        "a result exactly at the target has met it")
+  (t/is (thrown? clojure.lang.ExceptionInfo (cp/check-target! 0.5))
+        "above the target and inside the window stops the run")
+  (t/is (= 1.2 (cp/check-target! 1.2))
+        "above the window is left to check-overflow!, which reports it better"))

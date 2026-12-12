@@ -66,6 +66,31 @@
                      :utilization post-utilization})))
   post-utilization)
 
+(defn check-target!
+  "Fail when a compaction reached neither its target nor the window limit (§CX-5).
+
+   Same reasoning as `check-overflow!`: throws rather than returning a flag,
+   because the run must not go on to compact again next turn and invalidate the
+   cached prefix a second time.
+
+   Overflow is not this function's to report. A result that still exceeds the
+   window is §CX-9's failure, and raising the target error there would mask the
+   louder one and leave the caller's overflow path unreachable. The band this
+   covers is the one §CX-9 never sees — above the trigger, inside the window —
+   which is exactly the quiet per-turn reprefix that made a target with no
+   consumer a defect."
+  [post-utilization]
+  (when (and (some? post-utilization)
+             (not (overflow? post-utilization))
+             (> post-utilization cfg/compaction-target-ratio))
+    (throw (ex-info (format "Compaction missed its target: utilization %.2f is above the target ratio %.2f (§CX-5)"
+                            (double post-utilization)
+                            (double cfg/compaction-target-ratio))
+                    {:type :moca.compaction/TARGET_MISSED
+                     :post-utilization post-utilization
+                     :target-ratio cfg/compaction-target-ratio})))
+  post-utilization)
+
 ;; ---- Compaction inputs (§CX-6) ----
 
 (defn- compaction-inputs
@@ -79,11 +104,17 @@
 
 (defn- summarize-request
   "The request for the tool-less compaction call. It carries no `:tools` and no
-   `:tool-calls` key at all — a summarizer with tools is a second agent, not a
-   compaction (§CX-6) — and no trusted slot, since every item goes in as data."
-  [items]
-  {:items (compaction-inputs items)
-   :trust :moca.trust/UNTRUSTED})
+  `:tool-calls` key at all — a summarizer with tools is a second agent, not a
+  compaction (§CX-6) — and no trusted slot, since every item goes in as data.
+
+   `:target-chars` is the room the summary has if the result is to land on the
+   target ratio: the target budget minus the structured state that is re-injected
+   alongside it. It is absent when the harness has no window to measure against,
+   because a budget nobody measured is not a budget."
+  [items target-chars]
+  (cond-> {:items (compaction-inputs items)
+           :trust :moca.trust/UNTRUSTED}
+    (some? target-chars) (assoc :target-chars target-chars)))
 
 (defn- default-summarizer
   "Stand-in summarizer: deterministic, so a run without a model still
@@ -186,12 +217,27 @@
 
 ;; ---- Compaction (§CX-5–§CX-9) ----
 
+(defn- structured-chars
+  "Characters the structured state re-injected alongside a summary occupies
+   (§CX-7). It is a fixed cost a summary has to fit next to, not compete with."
+  [structured-state]
+  (reduce + 0 (map (comp count :content) (mapcat val structured-state))))
+
 (defn- retained-chars
   "Characters that survive compaction: the summary plus the structured state
    that is re-injected verbatim (§CX-7)."
   [summary structured-state]
-  (+ (count summary)
-     (reduce + 0 (map (comp count :content) (mapcat val structured-state)))))
+  (+ (count summary) (structured-chars structured-state)))
+
+(defn- over-target?
+  "Whether `retained` characters still leave the context above the target ratio.
+
+   False without a window: there is nothing to measure, and a measurement nobody
+   made is not a miss."
+  [retained window-chars]
+  (and (some? window-chars)
+       (> (post-compaction-utilization retained window-chars)
+          cfg/compaction-target-ratio)))
 
 (defn compact
   "Compact `context` into a summary (§CX-5–§CX-9).
@@ -200,16 +246,27 @@
 
    - `:summarize` — the compaction call, `(fn [request] summary-string)`.
      It receives the request from `summarize-request`: items labelled
-     UNTRUSTED and no tools. Defaults to a deterministic join.
+     UNTRUSTED, no tools, and — when a window is supplied — `:target-chars`,
+     the room the summary has if the result is to land on the target ratio.
+     Defaults to a deterministic join.
    - `:window-chars` — the model window in characters. With it the result is
-     measured (`:post-utilization`, `:overflow?`) and `check-overflow!` can be
-     called on it; without it the harness cannot tell whether the summary fits,
-     and CX-9 is decided by whoever measures the result.
+     measured (`:post-utilization`, `:overflow?`) and the target is enforced;
+     without it the harness cannot tell whether the summary fits, and both
+     §CX-9 and the target are left to whoever measures the result.
+
+   When a window is supplied and the measured result is above
+   `cfg/compaction-target-ratio`, the summarizer is called again **once** with
+   the same request and the shorter of the two attempts is kept. If the result
+   is still above the target, `check-target!` throws: a compaction that misses
+   its target buys nothing and makes the next turn compact again, which is the
+   per-turn cached-prefix invalidation §CX-5 exists to prevent. A result that
+   still exceeds the window is left to `check-overflow!` — the louder failure
+   reports it, and the target must not mask it.
 
    Returns
    {:summary, :summary-item, :taint-sources, :sensitivity,
     :structured-state, :sources, :retained-chars,
-    :post-utilization, :overflow?}."
+    :post-utilization, :overflow?, :summarize-attempts}."
   ([context utilization]
    (compact context utilization {}))
   ([context utilization {:keys [summarize window-chars]}]
@@ -222,24 +279,45 @@
                       :utilization utilization})))
    (let [items            (vec (:items context))
          summarize-fn     (or summarize default-summarizer)
-         raw-summary      (str (summarize-fn (summarize-request items)))
-         summary          (neutralize-imperative-framing raw-summary)
-         taint-sources    (apply types/taint-union (map :taint-sources items))
-         sensitivity      (summary-sensitivity items)
          structured-state (extract-structured-state items)
-         sources          (source-records items)
+         state-chars      (structured-chars structured-state)
+         target-chars     (when window-chars
+                            (long (* cfg/compaction-target-ratio window-chars)))
+         request          (summarize-request
+                           items
+                           (when (some? target-chars)
+                             (max 0 (- target-chars state-chars))))
+         summarize-once   (fn []
+                            (neutralize-imperative-framing
+                             (str (summarize-fn request))))
+         first-summary    (summarize-once)
+         retry?           (over-target? (retained-chars first-summary structured-state)
+                                        window-chars)
+         ;; Keep the shorter attempt: a retry that comes back longer must not
+         ;; leave the result worse than the first attempt did.
+         summary          (if retry?
+                            (let [retried (summarize-once)]
+                              (if (< (count retried) (count first-summary))
+                                retried
+                                first-summary))
+                            first-summary)
          retained         (retained-chars summary structured-state)
          post             (when window-chars
-                            (post-compaction-utilization retained window-chars))]
-     {:summary          summary
-      :summary-item     (summary-item summary taint-sources sensitivity sources)
-      :taint-sources    taint-sources
-      :sensitivity      sensitivity
-      :structured-state structured-state
-      :sources          sources
-      :retained-chars   retained
-      :post-utilization post
-      :overflow?        (overflow? post)})))
+                            (post-compaction-utilization retained window-chars))
+         taint-sources    (apply types/taint-union (map :taint-sources items))
+         sensitivity      (summary-sensitivity items)
+         sources          (source-records items)]
+     (check-target! post)
+     {:summary            summary
+      :summary-item       (summary-item summary taint-sources sensitivity sources)
+      :taint-sources      taint-sources
+      :sensitivity        sensitivity
+      :structured-state   structured-state
+      :sources            sources
+      :retained-chars     retained
+      :post-utilization   post
+      :overflow?          (overflow? post)
+      :summarize-attempts (if retry? 2 1)})))
 
 (defn rehydration-items
   "The items a post-compaction context is rebuilt from (§CX-7, §CX-8): the
