@@ -18,6 +18,15 @@
   "Number of characters kept from the tail of truncated output (§OF-3)."
   4000)
 
+(def max-output-depth
+  "How deeply a tool result may nest before it is withheld (§TB-4).
+
+   Depth is a denial-of-service bound and a parsing bound at once: a result
+   nested deeper than any consumer expects is a result nothing here can reason
+   about, and withholding it is the only answer that does not hand the structure
+   on anyway."
+  32)
+
 ;; ---- Context limits (CX-4) ----
 
 (def truncation-marker

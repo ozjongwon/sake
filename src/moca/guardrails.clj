@@ -84,15 +84,45 @@
   (or (= taint-state :moca.trust/UNTRACEABLE)
       (boolean (seq taint-state))))
 
+;; ---- Resource scopes (ID-4) ----
+
+(def wildcard
+  "Stands for any operation or resource in a grant (§ID-4)."
+  :*)
+
+(defn grant-covers?
+  "Whether one `[operation resource]` grant covers a call's scope."
+  [[grant-op grant-resource] [operation resource]]
+  (and (or (= wildcard grant-op) (= grant-op operation))
+       (or (= wildcard grant-resource) (= grant-resource resource))))
+
+(defn scoped?
+  "Whether `[operation resource]` is inside `grants` (§ID-4).
+
+   Authority is scoped to what a call does and to what it does it to, not to the
+   tool it uses: the same tool against two resources is two questions, and only
+   one of them may be within the caller's authority.
+
+   No grants means resource scoping is not configured, so this has nothing to
+   say and the other rules decide. Grants that *are* configured fail closed on a
+   call that cannot name its scope — an operation or resource the kernel cannot
+   read is not one a grant can cover."
+  [grants operation resource]
+  (cond
+    (empty? grants) true
+    (or (nil? operation) (nil? resource)) false
+    :else (boolean (some #(grant-covers? % [operation resource]) grants))))
+
 (defn authorize
-  "Permission decision (§PM-1, PM-2, PM-3, PM-4).
-   Evaluates tool risk, target, data flow, sensitivity, and mode.
+  "Permission decision (§PM-1, PM-2, PM-3, PM-4, §ID-4).
+   Evaluates tool risk, scope, target, data flow, sensitivity, and mode.
    Returns a decision: :moca.decision/ALLOW, :ASK, or :DENY.
 
    The taint rule is checked in *every* mode, Bypass included: PM-3 says Bypass
    must not override the taint-based Ask for a sink."
   [risk mode call-args context-items
-   & {:keys [side-effecting? hard-policy? taint-state sensitivity-level]
+   & {:keys [side-effecting? hard-policy? taint-state sensitivity-level
+             operation resource grants]
       :or {side-effecting? false
            hard-policy? false
            taint-state #{}
@@ -101,6 +131,13 @@
     ;; PM-1: Deny for hard policy/confidentiality is not overridable by any mode
     hard-policy?
     (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/HARD_POLICY])
+
+    ;; ID-4: the operation and the resource are the scope, not the tool name.
+    ;; Checked before mode: a resource outside the caller's authority is not
+    ;; made reachable by running in a more permissive mode.
+    (not (scoped? grants operation resource))
+    (decision :effect :moca.decision/DENY
+              :reason-codes [:moca.guardrail/RESOURCE_SCOPE])
 
     ;; PM-2: Plan mode (read-only) denies writes and destructive operations
     (and (= mode :moca.mode/PLAN)

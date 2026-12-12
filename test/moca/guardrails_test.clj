@@ -49,3 +49,70 @@
                                  []
                                  :hard-policy? true)]
       (t/is (= :moca.decision/DENY (:effect decision))))))
+
+;; ---- ID-4: permissions scoped to operations and resources ----
+
+(defn- scoped-decision
+  "Authorize a call by its operation and resource rather than by its tool name."
+  [operation resource grants]
+  (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                {:tool "chart-reader" :target resource} []
+                :operation operation :resource resource :grants grants))
+
+(t/deftest id-4-the-same-tool-differs-by-target
+  (let [grants #{[:read "patient/1"]}]
+    (t/is (= :moca.decision/ALLOW
+             (:effect (scoped-decision :read "patient/1" grants)))
+          "the target inside the caller's scope is allowed")
+    (t/is (= :moca.decision/DENY
+             (:effect (scoped-decision :read "patient/2" grants)))
+          "the same tool against another target is not: a tool-name-keyed rule
+           cannot tell these two calls apart")
+    (t/is (some #{:moca.guardrail/RESOURCE_SCOPE}
+                (:reason-codes (scoped-decision :read "patient/2" grants)))
+          "the denial names the resource scope, not the tool or its risk")))
+
+(t/deftest id-4-the-same-target-differs-by-operation
+  (let [grants #{[:read "patient/1"]}]
+    (t/is (= :moca.decision/ALLOW
+             (:effect (scoped-decision :read "patient/1" grants)))
+          "reading the resource is granted")
+    (t/is (= :moca.decision/DENY
+             (:effect (scoped-decision :write "patient/1" grants)))
+          "writing the same resource is a different question with a different
+           answer")))
+
+(t/deftest id-4-a-wildcard-only-widens-its-own-dimension
+  (t/is (= :moca.decision/ALLOW
+           (:effect (scoped-decision :write "patient/9" #{[:* "patient/9"]})))
+        "an operation wildcard grants every operation on that resource")
+  (t/is (= :moca.decision/ALLOW
+           (:effect (scoped-decision :write "patient/9" #{[:write :*]})))
+        "a resource wildcard grants that operation on every resource")
+  (t/is (= :moca.decision/DENY
+           (:effect (scoped-decision :write "patient/9" #{[:read :*]})))
+        "but a wildcard does not widen the dimension it is not written on"))
+
+(t/deftest id-4-a-call-that-cannot-name-its-scope-is-not-covered
+  (let [grants #{[:read "patient/1"]}
+        decision (fn [operation resource]
+                   (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                                 {:tool "chart"} []
+                                 :operation operation :resource resource
+                                 :grants grants))]
+    (t/is (= :moca.decision/DENY (:effect (decision nil "patient/1")))
+          "an unstated operation matches no grant")
+    (t/is (= :moca.decision/DENY (:effect (decision :read nil)))
+          "and neither does an unstated resource")))
+
+(t/deftest id-4-without-grants-the-other-rules-decide
+  (t/is (= :moca.decision/ALLOW
+           (:effect (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                                  {:tool "chart" :target "patient/1"} [])))
+        "resource scoping is a seam: unconfigured, it says nothing")
+  (t/is (= :moca.decision/ASK
+           (:effect (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/EDIT
+                                  {:tool "send-email" :target "ops@corp.com"} []
+                                  :side-effecting? true
+                                  :taint-state #{:untrusted})))
+        "and it does not disturb the rules that were already deciding"))

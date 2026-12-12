@@ -38,7 +38,7 @@
 (defn- pipeline
   "A dispatcher pipeline whose stages record their invocations in `order`."
   [& {:keys [order authorize guardrail interceptors execute auditor check validate
-             operations]
+             operations resolve]
       :or {authorize (fn [_ _] {:effect :moca.decision/ALLOW :reason-codes []})
            execute (fn [c] {:call-id (:id c) :status :succeeded :content "ok"})
            validate identity}
@@ -60,6 +60,8 @@
       (some? auditor) (assoc :auditor auditor)
       (some? check) (assoc :check check)
       (some? operations) (assoc :operations operations)
+      (some? resolve) (assoc :resolve resolve)
+      (contains? opts :execution-identity) (assoc :execution-identity (:execution-identity opts))
       (contains? opts :max-rewrite-depth) (assoc :max-rewrite-depth (:max-rewrite-depth opts)))))
 
 ;; ---- T29 / CL-9: call ids ----
@@ -412,3 +414,101 @@
                              (pipeline :operations ops))]
       (t/is (= :moca.dispatch/EXECUTED (:outcome result)))
       (t/is (empty? (operation/all-ops ops))))))
+
+;; ---- ID-5: identifiers are untrusted input ----
+
+(def ^:private chart-call
+  "A call naming a resource by an identifier the model supplied."
+  {:id "c1"
+   :tool "chart-read"
+   :args {:patient "p-7"}
+   :target "p-7"
+   :risk :moca.tool/READ_ONLY
+   :side-effecting? false})
+
+(defn- resolver-pipeline
+  "A pipeline with an identifier resolver, recording the call each stage saw."
+  [resolve seen]
+  (pipeline :resolve (fn [c] (swap! seen conj [:resolve c]) (resolve c))
+            :authorize (fn [c _] (swap! seen conj [:authorize c])
+                         {:effect :moca.decision/ALLOW :reason-codes []})
+            :execute (fn [c] (swap! seen conj [:execute c]) {:status :succeeded})))
+
+(defn- saw?
+  [seen stage]
+  (first (filter #(= stage (first %)) @seen)))
+
+(t/deftest id-5-an-unresolvable-identifier-is-denied
+  (let [seen (atom [])
+        result (d/dispatch chart-call [] (rs)
+                           (resolver-pipeline
+                            (fn [_] {:ok? false :reason :not-found}) seen))]
+    (t/is (= :moca.dispatch/DENIED (:outcome result))
+          "an identifier that cannot be resolved is refused, not passed through")
+    (t/is (= :unresolved-resource (:reason result))
+          "and the refusal says why, so it is not mistaken for a policy denial")
+    (t/is (nil? (saw? seen :execute))
+          "nothing reached execution")
+    (t/is (nil? (saw? seen :authorize))
+          "the call is refused before it is authorized: there is no resolved
+           resource for a policy to have an opinion about")))
+
+(t/deftest id-5-the-raw-identifier-never-reaches-execution
+  (let [seen (atom [])
+        resolve (fn [c] {:ok? true
+                         :call (assoc c
+                                      :target "resolved:p-7"
+                                      :args {:patient "resolved:p-7"})})
+        result (d/dispatch chart-call [] (rs) (resolver-pipeline resolve seen))
+        authorized (second (saw? seen :authorize))
+        executed (second (saw? seen :execute))]
+    (t/is (= :moca.dispatch/EXECUTED (:outcome result)))
+    (t/is (= "resolved:p-7" (:target executed))
+          "execution runs against what the lookup returned")
+    (t/is (= {:patient "resolved:p-7"} (:args executed))
+          "and not against the raw value the model supplied")
+    (t/is (= "resolved:p-7" (:target authorized))
+          "authorization is checked against the resolved form, not the raw one")))
+
+(t/deftest id-5-a-resolver-that-throws-fails-closed
+  (let [seen (atom [])
+        result (d/dispatch chart-call [] (rs)
+                           (resolver-pipeline
+                            (fn [_] (throw (ex-info "index unavailable" {})))
+                            seen))]
+    (t/is (= :moca.dispatch/DENIED (:outcome result))
+          "a resolver that cannot answer refuses the call rather than letting it by")
+    (t/is (nil? (saw? seen :execute)))
+    (t/is (not (str/includes? (:feedback result) "index unavailable"))
+          "the feedback names no internals")))
+
+(t/deftest id-5-a-resolver-that-forgets-the-call-fails-closed
+  (let [seen (atom [])
+        result (d/dispatch chart-call [] (rs)
+                           (resolver-pipeline (fn [_] {:ok? true}) seen))]
+    (t/is (= :moca.dispatch/DENIED (:outcome result))
+          "a resolver that reports success and returns nothing is a bug, not a pass")
+    (t/is (nil? (saw? seen :execute)))))
+
+;; ---- TB-5: the execution identity is recorded with the operation ----
+
+(t/deftest tb-5-the-execution-identity-is-recorded-with-the-operation
+  (let [ops (operation/memory-store)
+        identity {:kind :sandbox :sandbox :bwrap :credentials :none}
+        result (d/dispatch call [] (rs)
+                           (pipeline :operations ops
+                                     :execution-identity identity))
+        record (first (operation/all-ops ops))]
+    (t/is (= :moca.dispatch/EXECUTED (:outcome result)))
+    (t/is (= identity (:execution-identity record))
+          "who executed the call travels with the operation, not just who asked")
+    (t/is (not (contains? identity :principal))
+          "and that identity is not the control-plane principal's")))
+
+(t/deftest tb-5-an-unstated-execution-identity-says-so
+  (let [ops (operation/memory-store)]
+    (d/dispatch call [] (rs) (pipeline :operations ops))
+    (t/is (= :moca.execution/UNSTATED
+             (:execution-identity (first (operation/all-ops ops))))
+          "a harness that does not know who executes says that, rather than
+           borrowing the principal's identity for the process")))

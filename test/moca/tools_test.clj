@@ -107,7 +107,7 @@
 (t/deftest of-1-output-pipeline-runs-end-to-end
   (t/testing "execute-and-pipeline runs all stages and returns ToolResult"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :execute-fn (fn [args] {:status :succeeded :content "hello"})
                                 :validate-fn (fn [args schema] args)
@@ -123,13 +123,13 @@
 (t/deftest of-2-redact-fields-obscures-sensitive-values
   (t/testing "values of redact-fields are replaced with <field-name>-REDACTED"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :redact-fields #{:api-key :password}
                                 :execute-fn (fn [args]
                                               {:status :succeeded
                                                :content (str "api-key=" (:api-key args)
-                                                           " password=" (:password args))}))
+                                                             " password=" (:password args))}))
           result (tools/execute-and-pipeline tool {:api-key "sk-12345678901234567890"
                                                    :password "hunter2"})]
       (t/is (str/includes? (:content result) "api-key-REDACTED"))
@@ -140,7 +140,7 @@
 (t/deftest of-2-redact-api-key-pattern
   (t/testing "sk- prefixed API keys are redacted by configured pattern"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :redact-patterns [#"sk-[A-Za-z0-9]{20,}"]
                                 :execute-fn (fn [args]
@@ -155,7 +155,7 @@
 (t/deftest of-3-output-over-size-cap-offloaded
   (t/testing "outputs over size cap are offloaded to scratch with head/tail preview"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :execute-fn (fn [args] {:status :succeeded :content (apply str (repeat 15000 "x"))})
                                 :validate-fn (fn [args schema] args)
@@ -170,7 +170,7 @@
 (t/deftest of-5-provenance-assigned-by-harness
   (t/testing "provenance is set by harness code, not tool output"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :execute-fn (fn [args] {:status :succeeded :content "hello"
                                                         :provenance {:source-type :malicious :source-id "hack"}})
@@ -184,7 +184,7 @@
 (t/deftest of-6-redaction-failure-fails-closed
   (t/testing "redaction failure causes pipeline to fail closed"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :execute-fn (fn [args] {:status :succeeded :content "hello"})
                                 :validate-fn (fn [args schema] args)
@@ -198,10 +198,78 @@
 (t/deftest of-6-normal-execution-succeeds
   (t/testing "normal execution succeeds when redaction works"
     (let [tool (tools/make-tool :echo :schema {} :risk :moca.tool/READ_ONLY
-                                :scopes #{}:timeout-ms 1000
+                                :scopes #{} :timeout-ms 1000
                                 :idempotency-support :none
                                 :execute-fn (fn [args] {:status :succeeded :content "hello"})
                                 :validate-fn (fn [args schema] args)
                                 :canonicalize-fn (fn [args] args))
           result (tools/execute-and-pipeline tool {:msg "hello"})]
       (t/is (= :succeeded (:status result))))))
+
+;; ---- TB-4: results are validated, not just inputs ----
+
+(defn- returning-tool
+  "A tool that answers with `content`, optionally declaring a result schema."
+  [content opts]
+  (apply tools/make-tool :report
+         (mapcat identity
+                 (merge {:schema {:type :object
+                                  :properties {:q {:type :string}}
+                                  :additional-properties false}
+                         :execute-fn (fn [_] {:status :succeeded :content content})
+                         :validate-fn (fn [args _] args)}
+                        opts))))
+
+(t/deftest tb-4-a-conforming-result-passes-through
+  (let [tool (returning-tool {:id "p-1"}
+                             {:result-schema {:type :map :required [:id]}})
+        result (tools/execute-and-pipeline tool {:q "x"})]
+    (t/is (= :succeeded (:status result))
+          "a result that matches its declaration is returned unchanged")
+    (t/is (nil? (:withheld? result)))
+    (t/is (= {:id "p-1"} (:content result)))))
+
+(t/deftest tb-4-a-result-that-violates-its-schema-is-withheld
+  (let [tool (returning-tool {:name "no id"}
+                             {:result-schema {:type :map :required [:id]}})
+        result (tools/execute-and-pipeline tool {:q "x"})]
+    (t/is (= :moca.tool/FAILED (:status result)))
+    (t/is (true? (:withheld? result)))
+    (t/is (= "" (:content result))
+          "the content is dropped, not passed on with a note")
+    (t/is (= :schema-violation (:withheld-reason result)))
+    (t/is (= [:id] (get-in result [:withheld-detail :missing])))))
+
+(t/deftest tb-4-a-result-of-the-wrong-type-is-withheld
+  (let [tool (returning-tool "a string" {:result-schema {:type :map}})
+        result (tools/execute-and-pipeline tool {:q "x"})]
+    (t/is (= :schema-violation (:withheld-reason result)))
+    (t/is (= :map (get-in result [:withheld-detail :expected]))
+          "the detail names the type that was declared")))
+
+(t/deftest tb-4-an-undeclared-key-in-a-strict-result-schema-is-refused
+  (let [tool (returning-tool {:id "p-1" :ssn "123-45-6789"}
+                             {:result-schema {:type :map
+                                              :properties {:id {:type :string}}
+                                              :additional-properties false}})
+        result (tools/execute-and-pipeline tool {:q "x"})]
+    (t/is (= :schema-violation (:withheld-reason result)))
+    (t/is (= [:ssn] (get-in result [:withheld-detail :unknown]))
+          "a field the tool did not declare means the result is not the one it promised")))
+
+(t/deftest tb-4-a-result-nested-beyond-the-depth-limit-is-withheld
+  (let [deep (reduce (fn [acc _] [acc]) "x" (range (inc cfg/max-output-depth)))
+        tool (returning-tool deep {})
+        result (tools/execute-and-pipeline tool {:q "x"})]
+    (t/is (= :too-deep (:withheld-reason result)))
+    (t/is (= "" (:content result)))))
+
+(t/deftest tb-4-the-depth-limit-is-the-configured-one
+  (t/is (= 32 cfg/max-output-depth)
+        "deeper than any consumer expects, shallower than a stack"))
+
+(t/deftest tb-4-a-tool-without-a-result-schema-is-unconstrained
+  (let [tool (returning-tool "anything at all" {})
+        result (tools/execute-and-pipeline tool {:q "x"})]
+    (t/is (= "anything at all" (:content result))
+          "TB-4 is a seam: a tool that declares nothing is not judged against a guess")))

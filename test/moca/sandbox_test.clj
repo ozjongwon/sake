@@ -63,3 +63,36 @@
       (t/is (= 500 (count (str/split-lines (:stderr stderr-result)))))
       (t/is (= "" (:stdout stderr-result))
             "stdout and stderr are drained separately, not merged"))))
+
+;; ---- TB-5: the tool process does not act as the harness ----
+
+(t/deftest tb-5-the-sandbox-clears-the-tool-environment
+  (let [sb (sandbox/bwrap-sandbox workspace scratch)
+        cmd ((deref #'sandbox/bwrap-cmd) sb "/usr/bin/echo" ["hi"])]
+    (t/is (some #{"--clearenv"} cmd)
+          "a tool process must not inherit the harness environment")
+    (t/is (empty? (:env sb))
+          "and the sandbox declares no environment of its own")
+    (t/is (true? (sandbox/credential-free-environment? sb))
+          "the declaration is asserted, not left to the comment that describes it")))
+
+(t/deftest tb-5-a-sandbox-carrying-credentials-is-not-credential-free
+  (t/is (false? (sandbox/credential-free-environment?
+                 (assoc (sandbox/bwrap-sandbox workspace scratch)
+                        :env {"OPENAI_API_KEY" "sk-test"}
+                        :env-isolated? false)))
+        "an environment with a credential in it is not credential-free")
+  (t/is (false? (sandbox/credential-free-environment?
+                 (assoc (sandbox/bwrap-sandbox workspace scratch)
+                        :env {"HARBOR_TOKEN" "abc"})))
+        "nor is one that claims isolation while carrying a credential"))
+
+(t/deftest tb-5-the-execution-identity-is-a-sandboxed-principal
+  (let [identity (sandbox/execution-identity (sandbox/bwrap-sandbox workspace scratch))]
+    (t/is (= :sandbox (:kind identity)))
+    (t/is (= :bwrap (:sandbox identity)))
+    (t/is (= :none (:credentials identity))
+          "the executing identity holds no credentials")
+    (t/is (= :denied (:network identity)))
+    (t/is (not (contains? identity :principal))
+          "and it carries no control-plane principal: the process cannot act as the harness")))

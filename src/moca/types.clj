@@ -179,11 +179,15 @@
    :signature signature})
 
 (defn operation-record
-  "Build an OperationRecord (§CK-5): idempotency-keyed state machine."
-  [& {:keys [idem-key state result-ref]}]
+  "Build an OperationRecord (§CK-5): idempotency-keyed state machine.
+
+   `:execution-identity` is who *ran* the call (§TB-5) — a sandboxed principal —
+   as distinct from the principal the call is run for."
+  [& {:keys [idem-key state result-ref execution-identity]}]
   {:idem-key idem-key
    :state (or state :moca.operation/PREPARED)
-   :result-ref result-ref})
+   :result-ref result-ref
+   :execution-identity execution-identity})
 
 ;; ---- Derived-item helpers ----
 

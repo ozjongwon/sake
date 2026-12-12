@@ -93,11 +93,12 @@
                   :call (checkpoint/call-hash call)}))
 
 (defn record
-  "Build the `PREPARED` record for a call about to run (§CK-5)."
-  [& {:keys [principal tenant run-id call]}]
+  "Build the `PREPARED` record for a call about to run (§CK-5, §TB-5)."
+  [& {:keys [principal tenant run-id call execution-identity]}]
   (types/operation-record
    :idem-key (idem-key :principal principal :tenant tenant :run-id run-id :call call)
-   :state prepared))
+   :state prepared
+   :execution-identity execution-identity))
 
 ;; ---- What a caller should do about a key ----
 

@@ -143,11 +143,36 @@
         {:stage :allow}))
     {:stage :allow}))
 
-(defn- attempt
-  "One full pass: validate → [G] → [P]/[C] → interceptors.
+(defn- resolve-stage
+  "Resolve the call's identifiers through an authorized lookup (§ID-5).
 
-   Returns {:outcome kw, ...} when the call stops, or {:pass {...}} when a
-   decision was reached."
+   A model-supplied identifier is untrusted input: it names a resource, it does
+   not prove one exists or that this caller may act on it. The resolver is where
+   that is settled, and it fails closed.
+
+   The kernel deliberately does not inspect *which* field the resolver rewrote —
+   that is the tool's business. What it guarantees is narrower and enough: what
+   proceeds to authorization and execution is what the lookup returned, so the
+   raw form cannot reach either."
+  [pipeline call]
+  (if-let [resolve (:resolve pipeline)]
+    (try
+      (let [resolved (resolve call)]
+        (if-let [resolved-call (and (:ok? resolved) (:call resolved))]
+          {:ok? true :call resolved-call}
+          ;; A resolver that reports success and returns nothing is a bug.
+          ;; Failing closed is the only reading that is not a bypass.
+          {:ok? false :reason :resolver-error}))
+      (catch Throwable _
+        {:ok? false :reason :resolver-error}))
+    {:ok? true :call call}))
+
+(defn- attempt
+  "One full pass: validate → resolve → [G] → [P]/[C] → interceptors.
+
+   Returns {:outcome kw, ...} when the call stops, {:block {...}} when it is
+   refused after canonicalization — which is what lets the refusal be audited as
+   a block — or {:pass {...}} when a decision was reached."
   [pipeline call ctx]
   (let [{:keys [ok?] canonical :call validation-message :feedback}
         (validate-stage pipeline call)]
@@ -155,33 +180,42 @@
       {:outcome :moca.dispatch/REJECTED
        :reason :invalid-call
        :feedback validation-message}
-      (let [guard (guardrail-stage pipeline canonical)]
-        (case (:stage guard)
-          :block
-          {:outcome :moca.dispatch/DENIED
-           :reason :guardrail-block
-           :call canonical
-           :decision {:effect :moca.decision/DENY
-                      :reason-codes (:reason-codes guard)
-                      :prompt? false}
-           :feedback (feedback "a guardrail blocked this call")}
+      (let [resolution (resolve-stage pipeline canonical)]
+        (if-not (:ok? resolution)
+          {:block {:call canonical
+                   :decision {:effect :moca.decision/DENY
+                              :reason-codes [:moca.guardrail/RESOURCE_UNRESOLVED]
+                              :prompt? false}
+                   :reason :unresolved-resource
+                   :message (feedback "the resource identifier could not be resolved")}}
+          (let [canonical (:call resolution)
+                guard (guardrail-stage pipeline canonical)]
+            (case (:stage guard)
+              :block
+              {:outcome :moca.dispatch/DENIED
+               :reason :guardrail-block
+               :call canonical
+               :decision {:effect :moca.decision/DENY
+                          :reason-codes (:reason-codes guard)
+                          :prompt? false}
+               :feedback (feedback "a guardrail blocked this call")}
 
-          :escalate
-          {:pass {:call canonical
-                  :decision {:effect :moca.decision/ASK
-                             :reason-codes (:reason-codes guard)
-                             :prompt? true}
-                  :rewrite? false
-                  :failures []}}
+              :escalate
+              {:pass {:call canonical
+                      :decision {:effect :moca.decision/ASK
+                                 :reason-codes (:reason-codes guard)
+                                 :prompt? true}
+                      :rewrite? false
+                      :failures []}}
 
-          :allow
-          (let [decision ((:authorize pipeline) canonical ctx)
-                {:keys [call decision rewrite? failures]}
-                (interceptor/run (:interceptors pipeline) canonical decision (:view pipeline))]
-            {:pass {:call call
-                    :decision decision
-                    :rewrite? (boolean rewrite?)
-                    :failures failures}}))))))
+              :allow
+              (let [decision ((:authorize pipeline) canonical ctx)
+                    {:keys [call decision rewrite? failures]}
+                    (interceptor/run (:interceptors pipeline) canonical decision (:view pipeline))]
+                {:pass {:call call
+                        :decision decision
+                        :rewrite? (boolean rewrite?)
+                        :failures failures}}))))))))
 
 ;; ---- Outcome construction ----
 
@@ -248,13 +282,20 @@
      :rs (next-run-state rs :moca.dispatch/ASKED)}))
 
 (defn- operation-record
-  "The `PREPARED` record for a call about to run (§CK-5)."
+  "The `PREPARED` record for a call about to run (§CK-5, §TB-5).
+
+   The execution identity is recorded with the operation because who *ran* the
+   call is not who it was run for. A deployment that supplies none gets
+   `:moca.execution/UNSTATED`, which says the harness did not know rather than
+   borrowing the principal's identity for the process."
   [pipeline call]
   (let [fields (:audit-fields pipeline)]
     (operation/record :principal (:principal fields)
                       :tenant (:tenant fields)
                       :run-id (:run-id fields)
-                      :call call)))
+                      :call call
+                      :execution-identity (get pipeline :execution-identity
+                                               :moca.execution/UNSTATED))))
 
 (defn- replay-outcome
   "The operation already finished: hand back what it recorded, execute nothing
@@ -398,6 +439,9 @@
 
      :ledger            atom from `new-ledger`
      :validate          fn call → canonical call, throws on invalid input
+     :resolve           fn call → {:ok? true, :call resolved} (or {:ok? false}),
+                        the authorized lookup user-supplied identifiers go
+                        through (ID-5); absent means no resolution is needed
      :guardrail         fn call → {:action :moca.guardrail/.. :reason-codes [..]}
      :authorize         fn call ctx → Decision
      :interceptors      ordered interceptors
@@ -433,8 +477,18 @@
         (record-call! (:ledger pipeline) call)
         (loop [call call depth 0]
           (let [result (attempt pipeline call ctx)]
-            (if-not (contains? result :pass)
+            (cond
+              ;; A stage that refuses after canonicalization. Routed through
+              ;; `deny-outcome` so the refusal is audited as a block rather than
+              ;; disappearing because it happened outside the decision path.
+              (contains? result :block)
+              (let [{:keys [call decision reason message]} (:block result)]
+                (deny-outcome pipeline call decision rs [] reason message))
+
+              (not (contains? result :pass))
               (assoc result :rs (next-run-state rs (:outcome result)))
+
+              :else
               (let [{:keys [call decision rewrite? failures]} (:pass result)]
                 (cond
                   (and rewrite? (< depth max-depth))

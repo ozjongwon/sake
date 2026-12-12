@@ -19,12 +19,18 @@
     args))
 
 (defn make-tool
-  "Build a tool with schema, risk, scopes, timeout, idempotency support (§TL-1)."
+  "Build a tool with schema, risk, scopes, timeout, idempotency support (§TL-1).
+
+   `:operation` is what the tool does — read, write, send, delete — and is the
+   first half of the scope authorization is decided on (§ID-4). It is separate
+   from `:risk`, which says how dangerous the doing is."
   [name & opts]
-  (let [{:keys [schema risk scopes timeout-ms idempotency-support
-                execute-fn validate-fn canonicalize-fn redact-fields redact-patterns]
+  (let [{:keys [schema risk operation scopes timeout-ms idempotency-support
+                execute-fn validate-fn canonicalize-fn redact-fields redact-patterns
+                result-schema]
         :or {schema {}
              risk :moca.tool/READ_ONLY
+             operation :read
              scopes #{}
              timeout-ms cfg/sandbox-timeout-ms
              idempotency-support :none
@@ -37,6 +43,7 @@
     {:name name
      :schema schema
      :risk risk
+     :operation operation
      :scopes scopes
      :timeout-ms timeout-ms
      :idempotency-support idempotency-support
@@ -44,13 +51,15 @@
      :validate-fn validate-fn
      :canonicalize-fn canonicalize-fn
      :redact-fields redact-fields
-     :redact-patterns redact-patterns}))
+     :redact-patterns redact-patterns
+     :result-schema result-schema}))
 
 (defn tool-spec [tool]
   "Return the tool's declaration map (§TL-1)."
   {:name (:name tool)
    :schema (:schema tool)
    :risk (:risk tool)
+   :operation (:operation tool)
    :scopes (:scopes tool)
    :timeout-ms (:timeout-ms tool)
    :idempotency-support (:idempotency-support tool)
@@ -127,16 +136,85 @@
              :offload-ref (str "offload-" (java.util.UUID/randomUUID)))
       (assoc result :truncated false))))
 
+;; ---- Result validation (TB-4) ----
+
+(defn- content-depth
+  "How deeply `content` nests: 1 for a scalar, plus one per collection level."
+  [content]
+  (if (coll? content)
+    (inc (reduce max 0 (map content-depth (if (map? content) (vals content) content))))
+    1))
+
+(defn- type-matches?
+  [declared content]
+  (case declared
+    nil true
+    :any true
+    :map (map? content)
+    :vector (vector? content)
+    :string (string? content)
+    ;; A type we do not understand cannot be matched, so it does not match.
+    false))
+
+(defn- schema-violation
+  "Why `content` does not satisfy the tool's declared result schema (TB-4).
+
+   Checked against the *result*, not the arguments: a tool that answers with
+   something other than what it declared is a tool whose output nothing
+   downstream can safely read."
+  [content schema]
+  (when schema
+    (or (when-not (type-matches? (:type schema) content)
+          {:reason :type
+           :expected (:type schema)
+           :actual (some-> content type str)})
+        (when (and (= :map (:type schema)) (seq (:required schema)))
+          (when-let [missing (seq (remove #(contains? content %) (:required schema)))]
+            {:reason :missing-keys :missing (vec missing)}))
+        (when (and (= :map (:type schema))
+                   (false? (:additional-properties schema))
+                   (seq (:properties schema)))
+          (when-let [unknown (seq (remove #(contains? (:properties schema) %)
+                                         (keys content)))]
+            {:reason :unknown-keys :unknown (vec unknown)})))))
+
+(defn- withheld
+  "A result the harness refuses to pass on (TB-4).
+
+   The content is dropped, not annotated. A note saying 'this failed a schema
+   check' would leave the payload in the model's context, which is the thing
+   being withheld."
+  [result reason detail]
+  (assoc result
+         :status :moca.tool/FAILED
+         :content ""
+         :withheld? true
+         :withheld-reason reason
+         :withheld-detail detail))
+
+(defn- validate-result
+  "Check a result against its tool's declaration and the depth limit (TB-4)."
+  [tool result]
+  (let [content (:content result)]
+    (if (> (content-depth content) cfg/max-output-depth)
+      (withheld result :too-deep {:limit cfg/max-output-depth})
+      (if-let [violation (schema-violation content (:result-schema tool))]
+        (withheld result :schema-violation violation)
+        result))))
+
 (defn execute-and-pipeline
-  "Execute a tool and run the output pipeline (OF-1, OF-2, OF-3, OF-6).
-   Pipeline stages: validate → redact → scan → label → cap/offload.
-   Redaction failures fail closed: output is withheld and nothing is persisted."
+  "Execute a tool and run the output pipeline (OF-1, OF-2, OF-3, OF-6, TB-4).
+   Pipeline stages: execute → validate result → redact → scan → label → cap/offload.
+   Redaction failures fail closed: output is withheld and nothing is persisted.
+   A result that does not match its declared schema, or nests beyond the depth
+   limit, is likewise withheld rather than passed on (TB-4)."
   [tool args]
   (let [validated   (tool-validate tool args)
         canonical   (tool-canonicalize tool validated)
         executed    (tool-execute tool canonical)
+        checked     (validate-result tool executed)
         redacted    (try
-                      (update executed :content #(redact-secrets % (:redact-fields tool) (:redact-patterns tool)))
+                      (update checked :content #(redact-secrets % (:redact-fields tool) (:redact-patterns tool)))
                       (catch Throwable e
                         (throw (ex-info "Redaction failed - output withheld" {:type :redaction-failure}))))
         scanned     (assoc redacted :injection? (:injection? (scan-for-injection (:content redacted))))

@@ -56,6 +56,38 @@
   (let [v @drained]
     (if (instance? Throwable v) (throw v) v)))
 
+;; ---- Execution identity (§TB-5) ----
+
+(def ^:private sensitive-env-pattern
+  #"(?i)(key|token|secret|password|passwd|credential|auth)")
+
+(defn credential-free-environment?
+  "Whether a sandboxed process is exposed to no harness credentials (§TB-5).
+
+   The environment is what a tool process would use to *be* the harness: an API
+   key, a token, a password. `bwrap` clears it (`--clearenv`) and sets only a
+   PATH, and this asserts the declaration instead of trusting the comment that
+   describes it."
+  [sandbox]
+  (and (true? (:env-isolated? sandbox))
+       (not-any? (fn [[k _]] (re-find sensitive-env-pattern (name k)))
+                 (:env sandbox))))
+
+(defn execution-identity
+  "The identity a tool process runs as (§TB-5).
+
+   Deliberately *not* the harness's: the process has no harness credentials, is
+   nobody inside its own user namespace, and cannot reach the control plane. What
+   comes back is a handle for a sandboxed principal, so an audit of a side effect
+   can say who executed it without implying the kernel did."
+  [sandbox]
+  {:kind :sandbox
+   :sandbox (:type sandbox)
+   :uid :nobody
+   :credentials :none
+   :network (:network sandbox)
+   :filesystem-scope (:filesystem-scope sandbox)})
+
 ;; ---- bwrap implementation ----
 
 (defn bwrap-sandbox
