@@ -14,6 +14,8 @@
 (def ^:private deepseek-model-name "deepseek-chat")
 (def ^:private deepseek-api-url "https://api.deepseek.com/v1/chat/completions")
 (def ^:private max-retries 3)
+(def ^:private curl-connect-timeout-ms 10000)
+(def ^:private curl-max-time-ms 30000)
 
 (defn- nvidia-api-key []
   (or (System/getenv "NVIDIA_API_KEY")
@@ -43,7 +45,9 @@
                              (str "sake-headers-" (java.util.UUID/randomUUID) ".txt"))]
     (try
       (spit payload-file payload)
-      (let [cmd (str "curl -s -D " header-file
+      (let [cmd (str "curl -s --connect-timeout " (/ curl-connect-timeout-ms 1000)
+                     " --max-time " (/ curl-max-time-ms 1000)
+                     " -D " header-file
                      " -X POST " url
                      " -H \"Content-Type: application/json\""
                      " -H \"Authorization: Bearer " api-key "\""
