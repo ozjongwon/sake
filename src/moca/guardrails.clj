@@ -26,10 +26,10 @@
 (defprotocol Guardrail
   "A boundary check that declares its violation action (§GR-1)."
   (check [this input]
-         "Run the guardrail on input. Returns {:action, :reason-codes} where
+    "Run the guardrail on input. Returns {:action, :reason-codes} where
           action is one of :moca.guardrail/ALLOW, :BLOCK, :FEED_BACK, :ESCALATE, :ABORT.")
   (violation-action [this]
-                    "The action this guardrail takes on violation (§GR-1)."))
+    "The action this guardrail takes on violation (§GR-1)."))
 
 ;; ---- Guardrail constructor ----
 
@@ -59,13 +59,13 @@
 (extend-protocol Guardrail
   clojure.lang.IPersistentMap
   (check [this input]
-         (try
-           ((:check-fn this) input)
-           (catch Throwable t
+    (try
+      ((:check-fn this) input)
+      (catch Throwable t
              ;; GR-2: fail closed on guardrail error
-             {:action :moca.guardrail/BLOCK :reason-codes [:moca.guardrail/GUARDRAIL_ERROR]})))
+        {:action :moca.guardrail/BLOCK :reason-codes [:moca.guardrail/GUARDRAIL_ERROR]})))
   (violation-action [this]
-                    (:violation-action this)))
+    (:violation-action this)))
 
 ;; ---- Permission model ----
 
@@ -73,6 +73,24 @@
   "Risks that change state or reach outside the sandbox: PM-2's taint rule and
    PM-3's Bypass limits apply to these."
   #{:moca.tool/WRITE :moca.tool/DESTRUCTIVE :moca.tool/EXTERNAL_EFFECT})
+
+(def sink-sensitive-fields
+  "Fields that carry the actual data payload for a tool call (§TF-5).
+
+   Taint in these fields means the data itself is untrusted and requires
+   Ask or Deny. Taint confined to non-sensitive fields (:path, :target, etc.)
+   can be allowed with field-level taint (TF-5), reducing unnecessary prompts."
+  #{:content :body :data :payload :message :text})
+
+(defn- field-tainted?
+  "TF-5: whether taint reaches sink-sensitive fields.
+
+   Returns true when any field in `field-taint-state` that is a
+   sink-sensitive field carries taint. Taint confined to non-sensitive
+   fields does not trigger Ask (§TF-5)."
+  [field-taint-state]
+  (boolean (seq (filter (fn [[field _taint-state]] (sink-sensitive-fields field))
+                        field-taint-state))))
 
 (defn tainted-flow?
   "PM-2: untrusted data influences this call.
@@ -119,14 +137,19 @@
    Returns a decision: :moca.decision/ALLOW, :ASK, or :DENY.
 
    The taint rule is checked in *every* mode, Bypass included: PM-3 says Bypass
-   must not override the taint-based Ask for a sink."
+   must not override the taint-based Ask for a sink. Field-level taint (§TF-5)
+   refines this: taint confined to non-sensitive fields does not trigger Ask.
+
+   Strict tier (Stage 5): in `:moca.mode/STRICT`, high-risk sinks require
+   explicit approval — they are Denied by default."
   [risk mode call-args context-items
    & {:keys [side-effecting? hard-policy? taint-state sensitivity-level
-             operation resource grants]
+             operation resource grants field-taint-state]
       :or {side-effecting? false
            hard-policy? false
            taint-state #{}
-           sensitivity-level :moca.sensitivity/INTERNAL}}]
+           sensitivity-level :moca.sensitivity/INTERNAL
+           field-taint-state {}}}]
   (cond
     ;; PM-1: Deny for hard policy/confidentiality is not overridable by any mode
     hard-policy?
@@ -147,6 +170,12 @@
     (decision :effect :moca.decision/DENY
               :reason-codes [:moca.guardrail/RESOURCE_SCOPE])
 
+    ;; Strict tier (Stage 5): high-risk sinks require explicit approval.
+    (and (= mode :moca.mode/STRICT)
+         (contains? external-sink-risks risk))
+    (decision :effect :moca.decision/DENY
+              :reason-codes [:moca.guardrail/STRICT_TIER])
+
     ;; PM-2: Plan mode (read-only) denies writes and destructive operations
     (and (= mode :moca.mode/PLAN)
          (contains? external-sink-risks risk)
@@ -154,9 +183,13 @@
     (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/PLAN_MODE_READ_ONLY])
 
     ;; PM-2/PM-3: taint rule — untrusted influence on a sink requires Ask,
-    ;; whichever mode the run is in.
+    ;; whichever mode the run is in. Field-level taint (§TF-5) refines this:
+    ;; taint confined to non-sensitive fields does not trigger Ask.
     (and (contains? external-sink-risks risk)
-         (tainted-flow? taint-state))
+         (or (and (seq field-taint-state)
+                  (field-tainted? field-taint-state))
+             (and (not (seq field-taint-state))
+                  (tainted-flow? taint-state))))
     (decision :effect :moca.decision/ASK
               :reason-codes [:moca.guardrail/TAINT_RULE]
               :prompt? true)

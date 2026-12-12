@@ -148,3 +148,81 @@
                                  {:tool "chart-reader" :target "patient/1"}
                                  [])]
       (t/is (= :moca.decision/ALLOW (:effect decision))))))
+
+;; ---- Strict tier (Stage 5, §TF-5) ----
+
+(t/deftest strict-denies-write-risk-in-strict-mode
+  (t/testing "Strict tier denies WRITE risk to high-risk sinks"
+    (let [decision (gr/authorize :moca.tool/WRITE :moca.mode/STRICT
+                                 {:tool "write-file" :target "/tmp/x.txt"}
+                                 []
+                                 :side-effecting? true)]
+      (t/is (= :moca.decision/DENY (:effect decision)))
+      (t/is (some #{:moca.guardrail/STRICT_TIER}
+                  (:reason-codes decision))
+            "the denial names the strict tier"))))
+
+(t/deftest strict-denies-destructive-risk-in-strict-mode
+  (let [decision (gr/authorize :moca.tool/DESTRUCTIVE :moca.mode/STRICT
+                               {:tool "delete-file" :target "/tmp/x.txt"}
+                               []
+                               :side-effecting? true)]
+    (t/is (= :moca.decision/DENY (:effect decision)))))
+
+(t/deftest strict-denies-external-effect-in-strict-mode
+  (let [decision (gr/authorize :moca.tool/EXTERNAL_EFFECT :moca.mode/STRICT
+                               {:tool "send-email" :target "ops@corp.com"}
+                               []
+                               :side-effecting? true)]
+    (t/is (= :moca.decision/DENY (:effect decision)))))
+
+(t/deftest strict-allows-read-only-in-strict-mode
+  (let [decision (gr/authorize :moca.tool/READ_ONLY :moca.mode/STRICT
+                               {:tool "chart-reader" :target "patient/1"}
+                               [])]
+    (t/is (= :moca.decision/ALLOW (:effect decision)))))
+
+;; ---- TF-5: field-level taint ----
+
+(t/deftest tf-5-field-level-taint-non-sensitive-field-allows
+  (t/testing "TF-5: taint confined to non-sensitive field does not trigger Ask"
+    (let [decision (gr/authorize :moca.tool/WRITE :moca.mode/EDIT
+                                 {:tool "write-file"
+                                  :target "/tmp/x.txt"
+                                  :args {:path "/tmp/x.txt" :content "hello"}}
+                                 []
+                                 :side-effecting? true
+                                 :taint-state #{"source-1"}
+                                 :field-taint-state {:path #{"source-1"}})]
+      (t/is (= :moca.decision/ALLOW (:effect decision))))))
+
+(t/deftest tf-5-field-level-taint-sensitive-field-asks
+  (let [decision (gr/authorize :moca.tool/WRITE :moca.mode/EDIT
+                               {:tool "write-file"
+                                :target "/tmp/x.txt"
+                                :args {:path "/tmp/x.txt" :content "secret"}}
+                               []
+                               :side-effecting? true
+                               :taint-state #{"source-1"}
+                               :field-taint-state {:content #{"source-1"}})]
+    (t/is (= :moca.decision/ASK (:effect decision)))))
+
+(t/deftest tf-5-no-field-taint-allows
+  (let [decision (gr/authorize :moca.tool/WRITE :moca.mode/EDIT
+                               {:tool "write-file"
+                                :target "/tmp/x.txt"
+                                :args {:path "/tmp/x.txt" :content "hello"}}
+                               []
+                               :side-effecting? true
+                               :field-taint-state {})]
+    (t/is (= :moca.decision/ALLOW (:effect decision)))))
+
+(t/deftest tf-5-strict-tier-field-taint-still-denies
+  (let [decision (gr/authorize :moca.tool/WRITE :moca.mode/STRICT
+                               {:tool "write-file"
+                                :target "/tmp/x.txt"
+                                :args {:path "/tmp/x.txt" :content "hello"}}
+                               []
+                               :side-effecting? true
+                               :field-taint-state {:path #{"source-1"}})]
+    (t/is (= :moca.decision/DENY (:effect decision)))))
