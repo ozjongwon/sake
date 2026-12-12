@@ -110,6 +110,16 @@
    it fails closed."
   500)
 
+;; ---- Sub-agents (SA-1–SA-8, DP-11) ----
+
+(def subagent-max-depth
+  "Maximum delegation depth for sub-agents (§SA-4, §9).
+
+   A bound, not a target: nesting past this is refused rather than allowed to
+   recurse. Default 1 means a run's tools may spawn sub-agents, but those
+   sub-agents may not spawn their own."
+  1)
+
 ;; ---- Memory (§MM-4, §MM-6) ----
 
 (def default-sensitivity
