@@ -61,16 +61,18 @@
 (defn make-tool-declaration
   "Build a tool declaration (§TL-1). Undeclared risk defaults to
    EXTERNAL_EFFECT (§DP-2)."
-  [& {:keys [name risk schema scopes timeout-ms idempotency-support
+  [& {:keys [name risk operation schema scopes timeout-ms idempotency-support
              execute-fn validate-fn canonicalize-fn redact-fields
              redact-patterns]
       :or {name nil
            risk :sake.tool/EXTERNAL_EFFECT
+           operation :read
            schema {}
            scopes #{}
            idempotency-support :none}}]
   {:name name
    :risk risk
+   :operation operation
    :schema schema
    :scopes scopes
    ;; Defaulted at the point of use, not with `:or`: a pack forwarding an
