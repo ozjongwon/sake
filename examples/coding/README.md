@@ -75,7 +75,7 @@ user=> (def item (cm/make-context-item
 #'user/item
 
 ;; Run the full agent (will prompt for write approvals via stdin)
-user=> (let [[result rs] (host/run-agent [item] "repl-run-1" "user" "default")]
+user=> (let [[result rs ctx] (host/run-agent [item] "repl-run-1" "user" "default")]
          (println "Result:" result)
          (println "Status:" (:status rs)))
 ```
@@ -97,6 +97,40 @@ The agent will:
 3. Dispatch tool calls through the SAKE dispatcher (validate → authorize → execute)
 4. Prompt you via stdin for `write_file` approvals (`y`/`n`)
 5. Loop until a final answer or terminal state
+
+## Interactive multi-turn mode (no args)
+
+```bash
+cd /home/jc/Work/moca
+
+export DEEPSEEK_API_KEY="your-deepseek-api-key"
+
+clojure -M:test -m sake.example.coding-host
+```
+
+Starts a REPL-style loop:
+
+```
+SAKE Coding Agent — Interactive Mode
+Type your request, or 'quit' / 'exit' / Ctrl-D to stop.
+---
+
+> List files in examples/coding
+Agent: ...
+
+> Create a hello-world function in hello.clj
+--- APPROVAL REQUIRED ---
+Call:  {:id "call-...", :tool "write_file", :args {:path "/tmp/hello.clj", :content "..."}, :risk :sake.tool/WRITE}
+Reason: permission-denied
+Approve? (y/n): y
+Agent: ...
+
+> quit
+Goodbye.
+```
+
+Context accumulates across turns, so the agent remembers prior tool results.
+Type `quit`, `exit`, or press `Ctrl-D` to stop.
 
 ## Tool set (all sandboxed)
 

@@ -190,7 +190,8 @@
 ;; ---- Main run loop ----
 
 (defn run-agent
-  "Run the coding agent interactively until a terminal state is reached."
+  "Run the coding agent until a terminal state is reached.
+   Returns [result rs ctx] so a multi-turn caller can carry context forward."
   [initial-items run-id principal tenant & {:keys [config]
                                             :or {config default-config}}]
   (let [rs (initial-rs run-id principal tenant)
@@ -206,13 +207,13 @@
       (let [{:keys [ctx rs result stopped?]}
             (core-loop/process-turn ctx rs config seams)]
         (if stopped?
-          [result rs]
+          [result rs ctx]
           (case result
             :sake.loop/ASKED
             (let [ask-result (handle-ask ctx rs result)]
               (if (:ok? ask-result)
                 (recur ctx (:rs ask-result))
-                [result (:rs ask-result)]))
+                [result (:rs ask-result) ctx]))
             :sake.loop/DENIED
             (do
               (println "Call denied by policy.")
@@ -229,11 +230,18 @@
 
 ;; ---- Public API ----
 
+(declare interactive-main)
+
 (defn -main
-  "Entry point: run the coding agent with a user prompt as the initial context
-   item. Usage: clojure -M:examples -m sake.example.coding-host \"<prompt>\""
+  "Entry point for the coding agent.
+   
+   Single-shot (with prompt arg):
+     clojure -M:test -m sake.example.coding-host \"<prompt>\"
+   
+   Interactive multi-turn (no args):
+     clojure -M:test -m sake.example.coding-host"
   [& args]
-  (when-let [prompt (first args)]
+  (if-let [prompt (first args)]
     (let [initial-item (cm/make-context-item
                         {:id "user-1"
                          :role :user
@@ -242,11 +250,43 @@
                          :taint-sources #{}
                          :provenance {:source-type :user-input}
                          :sensitivity :sake.sensitivity/INTERNAL})
-          [result final-rs] (run-agent [initial-item]
-                                       "coding-run-1"
-                                       "user"
-                                       "default")]
+          [result _final-rs _ctx] (run-agent [initial-item]
+                                             "coding-run-1"
+                                             "user"
+                                             "default")]
       (println "\n=== RUN COMPLETE ===")
-      (println "Status: " (:status final-rs))
-      (println "Result: " result))
-    (System/exit 0)))
+      (println "Status: completed")
+      (println "Result: " result)
+      (System/exit 0))
+    (interactive-main)))
+
+(defn interactive-main
+  "Interactive multi-turn loop: read user prompt, run agent, print result, repeat.
+   Context accumulates across turns so the agent remembers prior tool results."
+  []
+  (println "SAKE Coding Agent — Interactive Mode")
+  (println "Type your request, or 'quit' / 'exit' / Ctrl-D to stop.")
+  (println "---")
+  (loop [ctx []
+         run-id (str "interactive-" (java.util.UUID/randomUUID))]
+    (print "\n> ")
+    (flush)
+    (let [user-input (read-line)]
+      (if (or (nil? user-input)
+              (#{"" "quit" "exit"} (str/lower-case (str/trim user-input))))
+        (do (println "Goodbye.") (System/exit 0))
+        (let [item (cm/make-context-item
+                    {:id (str "user-" (java.util.UUID/randomUUID))
+                     :role :user
+                     :content user-input
+                     :trust :sake.trust/USER
+                     :taint-sources #{}
+                     :provenance {:source-type :user-input}
+                     :sensitivity :sake.sensitivity/INTERNAL})
+              new-ctx (conj ctx item)
+              [result _rs new-ctx] (run-agent new-ctx
+                                              run-id
+                                              "user"
+                                              "default")]
+          (println "\nAgent: " result)
+          (recur new-ctx run-id))))))
