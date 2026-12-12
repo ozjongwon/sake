@@ -1,4 +1,4 @@
-# Glossary — Agent Harness (moca)
+# Glossary — Agent Harness (sake)
 
 Terms used across the codebase, issues, tests, and ADRs. Use these terms exactly; do not drift to synonyms.
 

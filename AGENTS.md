@@ -1,12 +1,12 @@
-# Moca
+# SAKE
 
-Clojure agent harness: wraps an LLM in a
+Clojure agent kernel: wraps an LLM in a
 sandboxed agent with trust/taint/provenance tagging, guardrails, permissions,
 durability, and domain extension via Domain Packs. Clojure CLI 1.12.8, Java 21.
 
 ### Repo/Issue tracker
 
-Issues live in GitHub Issues for `ozjongwon/moca`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues for `ozjongwon/sake`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
@@ -38,7 +38,7 @@ Single-context layout: one `GLOSSARY.md` plus `docs/adr/` at the repo root. See 
 - `gh`: never put backticks in a double-quoted string and never use heredocs in the
   `sh -c` wrapper. Write the body to a file and use `--body-file`.
   `gh issue view` fails (Projects-classic GraphQL): use
-  `gh api repos/ozjongwon/moca/issues/<n> --jq ...`.
+  `gh api repos/ozjongwon/sake/issues/<n> --jq ...`.
 - Misnested but balanced parens compile. Watch the reported test count.
 - `(t/is (= a b "message"))` compares three values; the message is `is`'s last arg.
 - Evals: DeepSeek (`deepseek-chat`) at 30 s spacing works; NVIDIA hits content-safety
@@ -53,5 +53,5 @@ Skills: `handoff-create`, `handoff-resume`.
 ## Key files
 <!-- Keep to the top ~10 and the architecture doc. The full table is in HANDOFF.md today. -->
 See `docs/ARCHITECTURE.md` (Appendix B: stage plan, Appendix C: traceability) and
-`src/moca/` (`core_loop.clj`, `guardrails.clj`, `dispatcher.clj`, `tools.clj`,
+`src/sake/` (`core_loop.clj`, `guardrails.clj`, `dispatcher.clj`, `tools.clj`,
 `config.clj`, `pack_registry.clj`).

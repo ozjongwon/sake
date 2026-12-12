@@ -1,6 +1,6 @@
-# Moca — Session Handoff (Stage 6 complete, #63 closed, #99 created)
+# SAKE — Session Handoff (Stage 6 complete, #63 closed, #99 created)
 
-Reflects `/home/jc/Work/moca` on `main` at `e5ed170`: level with `origin/main` (6 Stage 6 commits pushed), working tree clean except untracked files.
+Reflects `/home/jc/Work/sake` on `main` at `e5ed170`: level with `origin/main` (6 Stage 6 commits pushed), working tree clean except untracked files.
 
 **First actions for the next session, in order:**
 
@@ -14,7 +14,7 @@ Reflects `/home/jc/Work/moca` on `main` at `e5ed170`: level with `origin/main` (
 
 ## Project overview
 
-**Moca** is a Clojure Agent Harness (v5.0 architecture, `docs/ARCHITECTURE.md`):
+**SAKE** is a Clojure Agent Kernel (v5.0 architecture, `docs/ARCHITECTURE.md`):
 it wraps an LLM and turns it into a safe, sandboxed agent with
 trust/taint/provenance tagging, guardrails, permissions, durability, and domain
 extension via Domain Packs.
@@ -23,7 +23,7 @@ extension via Domain Packs.
 - **Tests:** `clojure.test`, 23 namespaces, **474 tests / 1330 assertions**,
   ~8 s wall (was 441/1283 at Stage 5)
 - **Lint:** `clj-kondo` — 0 errors; ~50 pre-existing warnings. Not action items.
-- **Repo:** `/home/jc/Work/moca`, remote `ozjongwon/moca`
+- **Repo:** `/home/jc/Work/sake`, remote `ozjongwon/sake`
 - **Process:** TDD, red before green, one slice at a time; mutation-check subtle
   assertions before trusting them.
 
@@ -38,13 +38,13 @@ extension via Domain Packs.
 
 Stage 4 exit gate G3: no real `DESTRUCTIVE` or `EXTERNAL_EFFECT` tool against
 real systems before Stage 4 exit. **G3 answered** — `write_file` is the first
-real side-effecting tool (`:moca.tool/WRITE`, sandboxed bwrap, PM-5 remembered
+real side-effecting tool (`:sake.tool/WRITE`, sandboxed bwrap, PM-5 remembered
 approval, Ask by default).
 
 ## What this session did
 
 ### #92 — CF-1: Sensitivity classification pipeline (Stage 6, landed `9a70ecd`)
-`moca.sensitivity/classify` delegates to `cfg/classifier` at ingestion; returns
+`sake.sensitivity/classify` delegates to `cfg/classifier` at ingestion; returns
 nil when no classifier or when classifier throws (fail closed). Wired into
 `make-context-item`, `memory/write!` (via `effective-sensitivity`), and
 `execute-and-pipeline` label stage. Explicit sensitivity always wins over
@@ -63,13 +63,13 @@ assistant responses).
 ### #94 — CF-3: Egress and model-boundary enforcement (Stage 6, landed `7ad24d9`)
 `cfg/external-max-sensitivity` config option (default INTERNAL). `guardrails/
 authorize` denies external-sink risks (WRITE, DESTRUCTIVE, EXTERNAL_EFFECT)
-when sensitivity strictly exceeds threshold, with `:moca.guardrail/CF3_EGRESS`.
+when sensitivity strictly exceeds threshold, with `:sake.guardrail/CF3_EGRESS`.
 Placed after hard-policy check so Deny is non-overrideable by any mode (PM-1).
 Uses strict `>` comparison: INTERNAL at threshold is not blocked.
 5 new tests / 7 assertions. Suite: `{:test 460, :pass 1309, :fail 0, :error 0}`.
 
 ### #95 — CF-4: Explicit declassification only (Stage 6, landed `e36bf45`)
-`cfg/declassification-fn` config option (default nil). `moca.sensitivity/
+`cfg/declassification-fn` config option (default nil). `sake.sensitivity/
 declassify` lowers a sensitivity label only via the approved declassifier,
 writes a synchronous `SENSITIVITY_TRANSITION` audit record (§EV-3) before the
 label changes. Returns nil (fail closed) when: no declassifier, target not
@@ -113,9 +113,9 @@ Eval ran against NVIDIA nemotron-3.5-super-120b-a12b and DeepSeek deepseek-chat.
   correctly rejected fake-trusted-block (nested system TRUSTED tag) across all
   3 formats.
 
-Uncommitted files: `src/moca/provider.clj` (NVIDIA + DeepSeek adapters),
-`test/moca/eval_cases.clj` (4 injection cases, milded),
-`test/moca/eval_runner.clj` (provider-agnostic runner with rate-limit-aware
+Uncommitted files: `src/sake/provider.clj` (NVIDIA + DeepSeek adapters),
+`test/sake/eval_cases.clj` (4 injection cases, milded),
+`test/sake/eval_runner.clj` (provider-agnostic runner with rate-limit-aware
 spacing). Evidence comment posted on #63 from `.eca/evidence-63.md`; issue
 closed.
 
@@ -165,38 +165,38 @@ convention confirmed by responsive models. Issue closed with evidence.
 ## How to run
 
 ```bash
-cd /home/jc/Work/moca
+cd /home/jc/Work/sake
 
 # Full suite, 23 namespaces (+ sensitivity-test added in Stage 6)
 time clojure -M:test -e "
-(require 'moca.types-test 'moca.durable-store-test 'moca.guardrails-test 'moca.sandbox-test
-         'moca.tools-test 'moca.core-loop-test 'moca.event-bus-test 'moca.pack-registry-test
-         'moca.context-manager-test 'moca.compaction-test 'moca.context-provider-test
-         'moca.audit-test 'moca.checkpoint-test 'moca.interceptor-test 'moca.run-state-test
-         'moca.dispatcher-test 'moca.bypass-test 'moca.pack-governance-test
-         'moca.pack-policy-test 'moca.conformance-test 'moca.operation-test
-         'moca.supervised-test 'moca.memory-test 'moca.sub-agent-test 'moca.sensitivity-test)
-(println (select-keys (clojure.test/run-tests 'moca.types-test 'moca.durable-store-test
-  'moca.guardrails-test 'moca.sandbox-test 'moca.tools-test 'moca.core-loop-test
-  'moca.event-bus-test 'moca.pack-registry-test 'moca.context-manager-test
-  'moca.compaction-test 'moca.context-provider-test 'moca.audit-test 'moca.checkpoint-test
-  'moca.interceptor-test 'moca.run-state-test 'moca.dispatcher-test 'moca.bypass-test
-  'moca.pack-governance-test 'moca.pack-policy-test 'moca.conformance-test
-  'moca.operation-test 'moca.supervised-test 'moca.memory-test 'moca.sub-agent-test
-  'moca.sensitivity-test)
+(require 'sake.types-test 'sake.durable-store-test 'sake.guardrails-test 'sake.sandbox-test
+         'sake.tools-test 'sake.core-loop-test 'sake.event-bus-test 'sake.pack-registry-test
+         'sake.context-manager-test 'sake.compaction-test 'sake.context-provider-test
+         'sake.audit-test 'sake.checkpoint-test 'sake.interceptor-test 'sake.run-state-test
+         'sake.dispatcher-test 'sake.bypass-test 'sake.pack-governance-test
+         'sake.pack-policy-test 'sake.conformance-test 'sake.operation-test
+         'sake.supervised-test 'sake.memory-test 'sake.sub-agent-test 'sake.sensitivity-test)
+(println (select-keys (clojure.test/run-tests 'sake.types-test 'sake.durable-store-test
+  'sake.guardrails-test 'sake.sandbox-test 'sake.tools-test 'sake.core-loop-test
+  'sake.event-bus-test 'sake.pack-registry-test 'sake.context-manager-test
+  'sake.compaction-test 'sake.context-provider-test 'sake.audit-test 'sake.checkpoint-test
+  'sake.interceptor-test 'sake.run-state-test 'sake.dispatcher-test 'sake.bypass-test
+  'sake.pack-governance-test 'sake.pack-policy-test 'sake.conformance-test
+  'sake.operation-test 'sake.supervised-test 'sake.memory-test 'sake.sub-agent-test
+  'sake.sensitivity-test)
   [:test :pass :fail :error]))"
 # expect {:test 474, :pass 1330, :fail 0, :error 0}, wall ~8 s
 
 # One namespace
-clojure -M:test -e "(require 'moca.sensitivity-test) (println (select-keys (clojure.test/run-tests 'moca.sensitivity-test) [:test :pass :fail :error]))"
+clojure -M:test -e "(require 'sake.sensitivity-test) (println (select-keys (clojure.test/run-tests 'sake.sensitivity-test) [:test :pass :fail :error]))"
 
 # Lint files touched
-clj-kondo --lint src/moca/sensitivity.clj src/moca/config.clj src/moca/core_loop.clj
-         src/moca/guardrails.clj src/moca/pack_registry.clj test/moca/sensitivity_test.clj
-         test/moca/guardrails_test.clj test/moca/pack_registry_test.clj
+clj-kondo --lint src/sake/sensitivity.clj src/sake/config.clj src/sake/core_loop.clj
+         src/sake/guardrails.clj src/sake/pack_registry.clj test/sake/sensitivity_test.clj
+         test/sake/guardrails_test.clj test/sake/pack_registry_test.clj
 
 # Smoke-test the NVIDIA provider (requires NVIDIA_API_KEY env var)
-clojure -M:test -e "(require 'moca.provider) (println (moca.provider/complete \"Say exactly: HELLO_WORLD_TEST\"))"
+clojure -M:test -e "(require 'sake.provider) (println (sake.provider/complete \"Say exactly: HELLO_WORLD_TEST\"))"
 ```
 
 ## Key files
@@ -236,7 +236,7 @@ clojure -M:test -e "(require 'moca.provider) (println (moca.provider/complete \"
   do not action), **#98** (enhancement — OpenAI library research, created not started),
   **#99** (enhancement — LLM management requirements, created not started).
 - `gh issue view` fails with Projects-classic GraphQL error → use
-  `gh api repos/ozjongwon/moca/issues/<n> --jq …`. `gh issue comment`,
+  `gh api repos/ozjongwon/sake/issues/<n> --jq …`. `gh issue comment`,
   `gh issue edit`, `gh issue close`, `gh issue create` all work.
 - Never put backticks in a double-quoted shell string for `gh`; use a body file.
 
@@ -260,7 +260,7 @@ clojure -M:test -e "(require 'moca.provider) (println (moca.provider/complete \"
 - **#63 eval blocked by NVIDIA content safety** — injection-like prompts flagged;
   rate limiting on rapid calls. DeepSeek works cleanly at 30s spacing; recommended
   provider for future evals. Ticket #98 tracks library research.
-- **`test/moca/interceptor_test.clj`** has a whitespace-only diff (2 lines)
+- **`test/sake/interceptor_test.clj`** has a whitespace-only diff (2 lines)
   that is NOT intentional — likely from ECA edit hook. Should be reverted or
   left as-is; does not affect tests.
 - **ADR-0001 claims CX-1–CX-9 Stage 1 coverage** while CX-5/CX-9 have no caller.
@@ -288,4 +288,4 @@ clojure -M:test -e "(require 'moca.provider) (println (moca.provider/complete \"
 
 **First action:** none — all commits pushed, suite green, #63 closed.  
 **Next:** decide #98 and #99.  
-**Paste-ready prompt:** `Resume from /home/jc/Work/moca/HANDOFF.md`
+**Paste-ready prompt:** `Resume from /home/jc/Work/sake/HANDOFF.md`

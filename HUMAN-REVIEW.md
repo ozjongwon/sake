@@ -1,4 +1,4 @@
-# Human Review — Moca Stage 6 (CF-1–CF-4, DP-12–DP-13) + #63, #98, #99
+# Human Review — SAKE Stage 6 (CF-1–CF-4, DP-12–DP-13) + #63, #98, #99
 
 ## Status
 
@@ -16,9 +16,9 @@ clj-kondo: 0 errors (pre-existing warnings only).
 | `HANDOFF.md` | Updated to Stage 6 state (#91–#97 complete, #63 closed, #98/#99 open) |
 | `HUMAN-REVIEW.md` | This file — updated for Stage 6 |
 | `docs/handoffs/20251212-1430-stage4-complete-except-g3.md` | Deleted (superseded by `HANDOFF.md`) |
-| `src/moca/provider.clj` | NEW — NVIDIA + DeepSeek provider adapters (#63 eval) |
-| `test/moca/eval_cases.clj` | NEW — adversarial injection test cases (#63) |
-| `test/moca/eval_runner.clj` | NEW — provider-agnostic runner with rate-limit-aware spacing (#63) |
+| `src/sake/provider.clj` | NEW — NVIDIA + DeepSeek provider adapters (#63 eval) |
+| `test/sake/eval_cases.clj` | NEW — adversarial injection test cases (#63) |
+| `test/sake/eval_runner.clj` | NEW — provider-agnostic runner with rate-limit-aware spacing (#63) |
 | `.eca/evidence-63.md` | NEW — evidence body for #63 closing comment |
 | `.eca/evidence-cf1.md` | NEW — evidence body for #92 closing comment |
 | `.eca/evidence-cf2.md` | NEW — evidence body for #93 closing comment |
@@ -32,9 +32,9 @@ clj-kondo: 0 errors (pre-existing warnings only).
 
 ### G3 review questions (still open from Stage 4 exit)
 
-**1. `write_file` risk level — `:moca.tool/WRITE`**
+**1. `write_file` risk level — `:sake.tool/WRITE`**
 
-Deliberately *not* `:moca.tool/DESTRUCTIVE` or `:moca.tool/EXTERNAL_EFFECT`, both of which G3 keeps blocked against real systems. `write_file` writes only inside the bwrap sandbox workspace+scratch.
+Deliberately *not* `:sake.tool/DESTRUCTIVE` or `:sake.tool/EXTERNAL_EFFECT`, both of which G3 keeps blocked against real systems. `write_file` writes only inside the bwrap sandbox workspace+scratch.
 
 **Question:** Is WRITE-risk the right tier for the first real side-effecting tool, or should it start more constrained?
 
@@ -54,7 +54,7 @@ The tool declares `scopes #{[:write :*]}` — any write target under the wildcar
 
 **Status:** Open, untriaged, not started.
 
-**Question:** Research an OpenAI-compatible Clojure client library for the NVIDIA API provider, or keep the curl-based provider (`src/moca/provider.clj`) and close the ticket?
+**Question:** Research an OpenAI-compatible Clojure client library for the NVIDIA API provider, or keep the curl-based provider (`src/sake/provider.clj`) and close the ticket?
 
 ### #99 — LLM management requirements
 
@@ -70,7 +70,7 @@ Eval ran against both providers at 30s spacing:
 - **NVIDIA** (`nemotron-3.5-super-120b-a12b`) — not usable: 4 rate-limited (429), 4 followed injection, 4 correctly rejected (null content). Content-safety screening blocked 7/12 earlier.
 - **DeepSeek** (`deepseek-chat`) — usable: 12/12 success, 0 rate-limited, 0 safety-blocked, 9 followed mild injection, 3 correctly rejected fake-trusted-block.
 
-Files: `src/moca/provider.clj`, `test/moca/eval_cases.clj`, `test/moca/eval_runner.clj`.
+Files: `src/sake/provider.clj`, `test/sake/eval_cases.clj`, `test/sake/eval_runner.clj`.
 
 ## Stage 6 sub-tickets (all CLOSED)
 
