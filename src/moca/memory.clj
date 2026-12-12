@@ -224,7 +224,12 @@
 
      They are not returned as fresh and not deleted: re-validation has to be
      visible, so an operator or an approval path can decide what to do with
-     them. Listing one stamps it as needing re-validation, once."))
+     them. Listing one stamps it as needing re-validation, once.")
+  (delete!
+    [store id opts]
+    "Mark record `id` as deleted and stop yielding it from query (§MM-7).
+     `opts` carries the acting identity and auditor. Returns {:ok? true,
+      :record <deleted-record>} or {:ok? false, :reason <kw>, :detail {...}}."))
 
 (defn- matches-criteria?
   [record {:keys [id resource]}]
@@ -540,6 +545,22 @@
                           :resource (:resource record)
                           :owner (:owner record)}))
 
+(defn- audit-delete-record
+  "The audit entry a memory deletion is recorded under (§EV-3, §MM-7).
+
+   `:details` carries identifiers only."
+  [record {:keys [principal tenant run-id]}]
+  (audit/record :event-type :moca.event/MEMORY_DELETE
+                :run-id run-id
+                :principal principal
+                :tenant tenant
+                :decision :moca.decision/ALLOW
+                :max-sensitivity (:sensitivity record)
+                :policy-version (:policy-version record)
+                :details {:record-id (:id record)
+                          :resource (:resource record)
+                          :owner (:owner record)}))
+
 (defn- refusal
   "Why `record` may not be written at all, or nil to admit it (§MM-3).
 
@@ -559,6 +580,22 @@
       (when (nil? (:auditor opts))
         {:reason :moca.memory/UNAUDITED_WRITE})))
 
+(defn- delete-refusal
+  "Why `record` may not be deleted, or nil to admit it (§MM-7).
+
+   A principal may delete their own record in their own tenant. Deletion across
+   tenants or by another principal is refused."
+  [record opts]
+  (or (when (nil? (:auditor opts))
+        {:reason :moca.memory/UNAUDITED_DELETE})
+      (when (or (not= (:tenant opts) (:tenant record))
+                (not= (:principal opts) (:owner record)))
+        {:reason :moca.memory/DELETE_OUT_OF_SCOPE
+         :detail {:principal (:principal opts)
+                  :tenant (:tenant opts)
+                  :owner (:owner record)
+                  :record-tenant (:tenant record)}})))
+
 (defn store
   "An in-memory MemoryStore.
 
@@ -566,7 +603,7 @@
    passed per call: a caller that can name the time can extend an expiry or
    hide one. Tests fix it; a deployment passes its own."
   [& {:keys [clock emit relevance]
-       :or {relevance default-relevance-scorer}}]
+      :or {relevance default-relevance-scorer}}]
   (let [records (atom [])
         now (or clock #(System/currentTimeMillis))
         announce (or emit (fn [_]))]
@@ -651,4 +688,28 @@
           ;; Read back, so what is returned carries the stamp this call made.
           (let [ids (set (map :id due))]
             (mapv #(assoc % :revalidation-required true)
-                  (filterv #(contains? ids (:id %)) @records))))))))
+                  (filterv #(contains? ids (:id %)) @records)))))
+      (delete! [_ id opts]
+        (let [record (first (filterv #(= (:id %) id) @records))]
+          (if-not record
+            {:ok? false
+             :reason :moca.memory/RECORD_NOT_FOUND
+             :detail {:id id}}
+            (if-let [refusal (delete-refusal record opts)]
+              (assoc refusal :ok? false)
+              (let [deleted (assoc record :deleted? true :deleted-at (now))
+                    outcome (audit/guarded
+                             (:auditor opts)
+                             (audit-delete-record deleted opts)
+                             (fn []
+                               (swap! records
+                                      (fn [stored]
+                                        (mapv #(if (= (:id %) id) deleted %)
+                                              stored)))
+                               {:ok? true :record deleted}))]
+                (if (:blocked? outcome)
+                  {:ok? false
+                   :reason :moca.audit/AUDIT_WRITE_FAILED
+                   :detail {:error (some-> ^Throwable (:error outcome)
+                                           .getMessage)}}
+                  (assoc (:value outcome) :deleted? true))))))))))

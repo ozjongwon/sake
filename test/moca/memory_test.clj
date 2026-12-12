@@ -803,3 +803,88 @@
 
       (t/is (= 1 (count (mem/query store (scope))))
             "only alice's record is visible to alice's scope"))))
+
+;; ---- MM-7: deletion propagation ----
+
+(defn- delete-as
+  "Delete record with id `id` as `alice` in `tenant-a`, with an auditor unless overridden."
+  [store id & {:as opts}]
+  (mem/delete! store id (merge {:principal "alice"
+                                :tenant "tenant-a"
+                                :auditor (auditor)}
+                               opts)))
+
+(t/deftest mm-7-deletion-removes-record-from-query
+  (t/testing "MM-7: a deleted record is not yielded by query"
+    (let [store (store-with [(record {:id "rec-1"})
+                             (record {:id "rec-2" :content "other record"})])]
+      (t/is (= 2 (count (mem/query store (scope)))))
+
+      (let [result (delete-as store "rec-1")]
+        (t/is (:ok? result))
+
+        (let [remaining (mem/query store (scope))]
+          (t/is (= 1 (count remaining)))
+          (t/is (= "rec-2" (:id (first remaining)))))))))
+
+(t/deftest mm-7-deletion-is-cross-tenant-isolated
+  (t/testing "MM-7: deletion under tenant A does not affect tenant B's records"
+    (let [store (store-with [(record {:id "rec-a" :tenant "tenant-a"})
+                             (record {:id "rec-b" :tenant "tenant-b"})])]
+      (t/is (= 1 (count (mem/query store (scope :tenant "tenant-a"))))
+            "tenant A sees one record")
+      (t/is (= 1 (count (mem/query store (scope :tenant "tenant-b"))))
+            "tenant B sees one record")
+
+      (let [result (mem/delete! store "rec-a" {:principal "alice"
+                                               :tenant "tenant-a"
+                                               :auditor (auditor)})]
+        (t/is (:ok? result))
+
+        (t/is (= 0 (count (mem/query store (scope :tenant "tenant-a"))))
+              "tenant A's record is gone")
+        (t/is (= 1 (count (mem/query store (scope :tenant "tenant-b"))))
+              "tenant B's record is unaffected")))))
+
+(t/deftest mm-7-deletion-requires-acting-identity
+  (t/testing "MM-7: a delete without an auditor is refused"
+    (let [store (store-with [(record {:id "rec-1"})])
+          result (mem/delete! store "rec-1" {:principal "alice" :tenant "tenant-a"})]
+      (t/is (false? (:ok? result)))
+      (t/is (= :moca.memory/UNAUDITED_DELETE (:reason result)))
+      (t/is (= 1 (count (mem/query store (scope))))
+            "nothing was deleted without an auditor"))))
+
+(t/deftest mm-7-deletion-cross-tenant-delete-is-refused
+  (t/testing "MM-7: a principal cannot delete another tenant's record"
+    (let [store (mem/store {:clock (constantly t0)})
+          log (audit/memory-store)
+          _ (mem/write! store (record {:id "rec-a" :tenant "tenant-a" :owner "alice"})
+                        {:principal "alice" :tenant "tenant-a" :auditor (auditor log)})
+          _ (mem/write! store (record {:id "rec-b" :tenant "tenant-b" :owner "bob"})
+                        {:principal "bob" :tenant "tenant-b" :auditor (auditor log)})
+          result (mem/delete! store "rec-b" {:principal "alice"
+                                              :tenant "tenant-a"
+                                              :auditor (auditor)})]
+      (t/is (false? (:ok? result)))
+      (t/is (= :moca.memory/DELETE_OUT_OF_SCOPE (:reason result)))
+      (t/is (= 1 (count (mem/query store (scope :tenant "tenant-b"
+                                              :principal "bob"))))
+            "tenant B's record still exists after refused cross-tenant delete"))))
+
+(t/deftest mm-7-deleted-record-is-not-a-merge_target
+  (t/testing "MM-7: a deleted record is not queryable and not resurrected by merge"
+    (let [store (mem/store {:clock (constantly t0)})
+          log (audit/memory-store)
+          deleted (write-as store (record {:id "rec-1" :deleted? true})
+                            :auditor (auditor log))
+        result (write-as store (record {:id "rec-1" :content "new content"})
+                         :auditor (auditor log))]
+      (t/is (:ok? deleted))
+      (t/is (:ok? result))
+      (t/is (false? (:merged? result))
+            "writing a deleted record's id does not merge into it")
+      (t/is (= 1 (count (mem/query store (scope))))
+            "only the new (non-deleted) record is queryable")
+      (t/is (= "new content" (:content (first (mem/query store (scope)))))
+            "the new record's content is what's visible"))))
