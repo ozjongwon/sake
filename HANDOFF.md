@@ -1,19 +1,16 @@
-# Moca — Session Handoff (Stage 4 in progress: #68–#81, #79, #80 landed, G3 next)
+# Moca — Session Handoff (Stage 4 in progress: #68–#81, #79, #80 landed, G3 answered — write_file + PM-5 approval)
 
 Supersedes `/tmp/moca-handoff-stage4-75-in-progress.md` (that copy is in `/tmp`
 and will not survive a reboot; this file supersedes it).
-Reflects `/home/jc/Work/moca` on `main` at `aadde4f` — the last **code** commit;
-the commit that added this file is the one after it, so `git log -1` will show a
-newer sha. Working tree has 8 modified files (uncommitted): `src/moca/config.clj`,
-`src/moca/core_loop.clj`, `src/moca/loop.clj`, `src/moca/memory.clj`,
-`src/moca/context_manager.clj`, `test/moca/core_loop_test.clj`,
-`test/moca/context_manager_test.clj`, `test/moca/memory_test.clj`.
+Reflects `/home/jc/Work/moca` on `main` at `f8f3242` — all Stage 4 code commits
+(#79, #80, #81, write_file/G3) are committed and pushed to `origin/main`.
+Working tree clean.
 
 **First actions for the next session, in order:**
 
 1. Nothing to push, nothing to verify — every commit below is on `origin/main`
    and the suite is green as of this file. Confirm with the command in "How to
-   run"; expect `{:test 392, :pass 1192, :fail 0, :error 0}`, ~11 s.
+   run"; expect `{:test 399, :pass 1208, :fail 0, :error 0}`, ~11 s.
 2. **#79 and #81 are landed.** Compaction wiring (#81) and computed dedup
    identity/embedding scoring (#79) are both in `src/`. Compaction is triggered
    in `core_loop/process-turn` before `build-request`; memory dedup uses
@@ -25,8 +22,13 @@ newer sha. Working tree has 8 modified files (uncommitted): `src/moca/config.clj
    Ask-class pause, re-validation notices render as UNTRUSTED tail entries in
    the Context Manager, and a failing re-validation check aborts the run (fail
    closed).
-4. Stage 4 exit still needs **G3** answered: what the first real side-effecting
-   tool is, and under which approvals.
+4. **G3 answered.** `write_file` is the first real side-effecting tool
+   (commit `f8f3242`, ticket #83): `:moca.tool/WRITE` risk, `:write` operation,
+   full idempotency support, sandboxed bwrap execution, UNTRUSTED output, and a
+   PM-5 remembered-approval model (Ask by default; Plan mode Deny; tainted sink
+   → Ask; resource scope Deny; Bypass needs verified-sandbox preflight).
+   Evidence comment posted on #83 from a body file. Stage 4 exit is pending
+   only on final confirmation/evidence review.
 
 ---
 
@@ -38,7 +40,7 @@ trust/taint/provenance tagging, guardrails, permissions, durability, and domain
 extension via Domain Packs.
 
 - **Language:** Clojure on JVM (Clojure CLI 1.12.8, Java 21)
-- **Tests:** `clojure.test`, 23 namespaces, **392 tests / 1192 assertions**,
+- **Tests:** `clojure.test`, 23 namespaces, **399 tests / 1208 assertions**,
   ~11 s wall
 - **Lint:** `clj-kondo` — 0 errors; ~50 pre-existing warnings
   (`deftest`-inline-def, misplaced docstrings inside `defn` bodies, unused test
@@ -52,7 +54,7 @@ extension via Domain Packs.
 | Stage | Scope | State |
 |---|---|---|
 | 1–3 | core loop, sandbox, trust/taint, context, domain seams; audit, checkpoints, interceptors, supervised hooks, dispatcher, guardrails, packs, secrets, conformance | complete |
-| 4 | idempotency, crash reconciliation, governed memory, tool-boundary authorization | **#73, #74, #68, #75, #76, #77, #81, #79, #80 landed**; G3 still gates exit |
+| 4 | idempotency, crash reconciliation, governed memory, tool-boundary authorization | **#73, #74, #68, #75, #76, #77, #81, #79, #80 landed**; G3 answered — `write_file` + PM-5 approval (f8f3242, #83) |
 | 5–6 | tenancy, field-level taint, sub-agents, `strict` tier; `CF-1`–`CF-4`, external pack trust | not started |
 
 Stage 4 exit is gated by **G3: no real side-effecting tool may run against a real
