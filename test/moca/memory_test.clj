@@ -322,6 +322,326 @@
           (str "approval is decided before the audit write, so a refused write "
                "leaves no entry claiming it was allowed"))))
 
+;; ---- MM-5: dedup and merge ----
+
+(defn- stamped
+  "A record as the store would hold it: identity, timestamps and label
+   assigned. `merge-records` is pure, so its inputs are built, not written."
+  [& {:as overrides}]
+  (merge (record {:id "rec-a"
+                  :created-at t0
+                  :updated-at t0
+                  :taint-sources #{"src-a"}})
+         overrides))
+
+(t/deftest t11-a-permitted-merge-keeps-the-union-of-taint-and-provenance
+  (let [older (stamped {:id "rec-a"
+                        :created-at t0
+                        :updated-at t0
+                        :taint-sources #{"src-a"}
+                        :sensitivity :moca.sensitivity/INTERNAL
+                        :provenance (types/provenance :source-type :user-stated
+                                                      :source-id "msg-1"
+                                                      :principal "alice"
+                                                      :tenant "tenant-a")})
+        newer (stamped {:id "rec-b"
+                        :created-at (+ t0 1000)
+                        :updated-at (+ t0 2000)
+                        :content "alice prefers email over phone, and not SMS"
+                        :taint-sources #{"src-b"}
+                        :sensitivity :moca.sensitivity/CONFIDENTIAL
+                        :provenance (types/provenance :source-type :tool-output
+                                                      :source-id "msg-2"
+                                                      :principal "alice"
+                                                      :tenant "tenant-a")})
+        merged (mem/merge-records older newer)]
+
+    (t/is (:ok? merged)
+          (str "the same tenant, owner and policy may merge: " (pr-str merged)))
+
+    (let [r (:record merged)]
+      (t/is (= #{"src-a" "src-b"} (:taint-sources r))
+            "the union of taint: a merge cannot launder a source away")
+      (t/is (= :moca.sensitivity/CONFIDENTIAL (:sensitivity r))
+            "the highest label of the inputs")
+      (t/is (= #{"msg-1" "msg-2"} (set (get-in r [:provenance :derived-from])))
+            "provenance includes both sources")
+      (t/is (= "rec-a" (:id r))
+            "the older identity survives, so nothing pointing at it is orphaned")
+      (t/is (= t0 (:created-at r))
+            "and a merge does not reset when the fact was first recorded")
+      (t/is (= (+ t0 2000) (:updated-at r))
+            "but it does record that the fact changed")
+      (t/is (= "alice prefers email over phone, and not SMS" (:content r))
+            "the newest account of the fact is the one kept")))
+
+  (t/testing "what a merge unions does not depend on argument order"
+    (let [a (stamped {:id "rec-a" :created-at t0 :updated-at t0
+                      :taint-sources #{"src-a"}})
+          b (stamped {:id "rec-b" :created-at (+ t0 1000) :updated-at (+ t0 2000)
+                      :taint-sources #{"src-b"}
+                      :sensitivity :moca.sensitivity/CONFIDENTIAL})
+          symmetric (fn [x y]
+                      (select-keys (:record (mem/merge-records x y))
+                                   [:taint-sources :sensitivity :updated-at
+                                    :expires-at :review-at]))]
+      (t/is (= (symmetric a b) (symmetric b a))
+            "the union and the timestamps do not depend on which came first")
+      (t/is (= "rec-a" (:id (:record (mem/merge-records a b))))
+            "the record merged into keeps its identity")
+      (t/is (= "rec-b" (:id (:record (mem/merge-records b a))))
+            "so a merge never renames the record something points at"))))
+
+(t/deftest mm-5-a-merge-cannot-cross-a-boundary
+  (let [a (stamped {:id "rec-a"})]
+    (doseq [[boundary other]
+            [[:tenant (stamped {:id "rec-b" :tenant "tenant-b"})]
+             [:owner (stamped {:id "rec-b" :owner "bob"})]
+             [:policy-version (stamped {:id "rec-b" :policy-version "policy-2"})]]]
+      (let [result (mem/merge-records a other)]
+        (t/is (false? (:ok? result))
+              (str "a merge across " boundary " must be refused"))
+        (t/is (= :moca.memory/MERGE_BOUNDARY_CROSSED (:reason result))
+              (str "the " boundary " refusal must be distinguishable"))
+        (t/is (= boundary (get-in result [:detail :boundary]))
+              (str "the refusal must name the " boundary " it would have crossed"))))))
+
+(t/deftest mm-5-a-merge-does-not-extend-a-records-life
+  (let [a (stamped {:id "rec-a" :expires-at (+ t0 1000) :review-at (+ t0 5000)})
+        b (stamped {:id "rec-b" :created-at (+ t0 100) :expires-at (+ t0 9000)
+                    :review-at (+ t0 9000)})
+        r (:record (mem/merge-records a b))]
+    (t/is (= (+ t0 1000) (:expires-at r))
+          "the shorter life wins: merging is not a way to keep a stale fact alive")
+    (t/is (= (+ t0 5000) (:review-at r))
+          "nor a way to postpone a review the record is already due")))
+
+(t/deftest mm-5-a-write-with-a-matching-dedup-key-merges-into-the-stored-record
+  (let [store (mem/store {:clock (constantly t0)})
+        log (audit/memory-store)
+        first-write (write-as store (record {:dedup-key "pref"
+                                             :taint-sources #{"src-a"}})
+                              :auditor (auditor log))
+        second-write (write-as store (record {:dedup-key "pref"
+                                              :content "alice prefers email"
+                                              :taint-sources #{"src-b"}})
+                               :auditor (auditor log))]
+    (t/is (:ok? first-write))
+    (t/is (:merged? second-write)
+          (str "the second write collapses into the first: " (pr-str second-write)))
+
+    (let [records (mem/query store (scope))]
+      (t/is (= 1 (count records)) "one record, not two")
+      (t/is (= (:id (:record first-write)) (:id (first records)))
+            "the stored identity is kept")
+      (t/is (= #{"src-a" "src-b"} (:taint-sources (first records)))
+            "the new taint is added to what was there, never instead of it")
+      (t/is (= "alice prefers email" (:content (first records)))
+            "and the newer content is what the record now says"))
+
+    (t/is (= 2 (count (audit/entries log)))
+          "both writes are audited: a merge is still a privileged write")))
+
+(t/deftest mm-5-records-without-a-dedup-key-never-merge
+  (let [store (mem/store {:clock (constantly t0)})]
+    (write-as store (record))
+    (write-as store (record))
+    (t/is (= 2 (count (mem/query store (scope))))
+          "identity is the caller's claim; the store does not guess it")))
+
+(t/deftest mm-5-a-refused-merge-stores-the-candidate-separately
+  (let [store (mem/store {:clock (constantly t0)})]
+    (write-as store (record {:dedup-key "pref" :policy-version "policy-1"}))
+    (let [result (write-as store (record {:dedup-key "pref"
+                                          :policy-version "policy-2"
+                                          :content "newer"}))]
+      (t/is (:ok? result) "a refused merge is not a refused write")
+      (t/is (false? (:merged? result)) "but it is not a merge either")
+      (t/is (= 2 (count (mem/query store (scope))))
+            (str "both records survive: the boundary that blocked the merge "
+                 "is what keeps them apart")))))
+
+(t/deftest mm-5-a-dead-record-is-not-a-merge-target
+  (let [store (mem/store {:clock (constantly t0)})]
+    (write-as store (record {:dedup-key "pref" :deleted? true}))
+    (let [result (write-as store (record {:dedup-key "pref"}))]
+      (t/is (false? (:merged? result))
+            "merging into a deleted record would resurrect it")
+      (t/is (= ["alice prefers email over phone"]
+               (mapv :content (mem/query store (scope))))))))
+
+(t/deftest mm-5-a-merge-is-approved-as-the-record-it-produces
+  (let [store (mem/store {:clock (constantly t0)})
+        sensitive (record {:dedup-key "pref"
+                           :sensitivity :moca.sensitivity/CONFIDENTIAL})
+        plain (record {:dedup-key "pref" :sensitivity :moca.sensitivity/INTERNAL})]
+    (t/is (:ok? (write-as store sensitive :approval (approval-for sensitive))))
+
+    (let [refused (write-as store plain)]
+      (t/is (= :moca.memory/APPROVAL_REQUIRED (:reason refused))
+            "this write produces a CONFIDENTIAL record, so it needs that approval")
+      (t/is (= 1 (count (mem/query store (scope))))
+            "and nothing was added or merged in"))
+
+    (let [approved (write-as store plain :approval (approval-for sensitive))]
+      (t/is (:merged? approved)
+            "approval for the record it produces is what a merge needs")
+      (t/is (= 1 (count (mem/query store (scope))))))))
+
+;; ---- MM-6: sliding TTL, absolute max age, re-validation ----
+
+(def ^:private a-day (* 24 3600 1000))
+
+(defn- movable-clock
+  "A store on a clock the test can move, since MM-6 is about time passing.
+   `advance!` returns the new time."
+  []
+  (let [now (atom t0)]
+    {:store (mem/store {:clock (fn [] @now)})
+     :advance! (fn [ms] (swap! now + ms))}))
+
+(t/deftest mm-6-the-configured-windows-are-the-documented-ones
+  (t/is (= 7776000000 cfg/memory-sliding-ttl-ms)
+        "the sliding window is 90 days")
+  (t/is (= 31536000000 cfg/memory-absolute-max-age-ms)
+        "the absolute ceiling is 365 days"))
+
+(t/deftest mm-6-a-sliding-window-runs-out-when-nothing-retrieves-the-record
+  (let [{:keys [store advance!]} (movable-clock)]
+    (write-as store (record))
+    (advance! a-day)
+    (t/is (= 1 (count (mem/query store (scope))))
+          "it is fresh on day one")
+    (advance! cfg/memory-sliding-ttl-ms)
+    (t/is (= [] (mem/query store (scope)))
+          "a record nobody retrieved for the whole window is gone")))
+
+(t/deftest mm-6-retrieval-refreshes-the-sliding-window
+  (let [{:keys [store advance!]} (movable-clock)]
+    (write-as store (record))
+    (advance! (- cfg/memory-sliding-ttl-ms (* 10 a-day)))
+    (t/is (= 1 (count (mem/retrieve store (scope))))
+          "retrieved with ten days to spare")
+    (advance! (* 20 a-day))
+    (t/is (= 1 (count (mem/query store (scope))))
+          "twenty days after the retrieval the window has not run out")
+    (t/is (some? (:last-retrieved-at (first (mem/query store (scope)))))
+          "retrieval is what the window counts from")))
+
+(t/deftest mm-6-query-does-not-refresh-the-sliding-window
+  (let [{:keys [store advance!]} (movable-clock)]
+    (write-as store (record))
+    (advance! (* 45 a-day))
+    (t/is (= 1 (count (mem/query store (scope)))) "a query can read it")
+    (advance! (* 46 a-day))
+    (t/is (= [] (mem/query store (scope)))
+          "but reading it through the explicit path does not keep it alive")))
+
+(t/deftest t18-daily-retrieval-cannot-refresh-past-the-absolute-ceiling
+  (let [{:keys [store advance!]} (movable-clock)]
+    (write-as store (record))
+    (dotimes [_ 200]
+      (advance! a-day)
+      (mem/retrieve store (scope)))
+    (t/is (= 1 (count (mem/query store (scope))))
+          "daily retrieval keeps the sliding window open, so it is not vacuous")
+
+    (dotimes [_ 200]
+      (advance! a-day)
+      (mem/retrieve store (scope)))
+    (t/is (= [] (mem/query store (scope)))
+          "but the absolute ceiling is not refreshed by retrieving the record")
+    (t/is (= 1 (count (mem/revalidation-required store (scope))))
+          (str "it surfaces for re-validation instead of refreshing itself "
+               "into immortality"))))
+
+(t/deftest mm-6-revalidation-is-visible-and-not-a-silent-deletion
+  (let [{:keys [store advance!]} (movable-clock)]
+    (write-as store (record))
+    (let [at (advance! cfg/memory-absolute-max-age-ms)
+          due (mem/revalidation-required store (scope))]
+      (t/is (= [] (mem/query store (scope))) "it is not returned as fresh")
+      (t/is (= 1 (count due)))
+      (t/is (true? (:revalidation-required (first due)))
+            "so the caller can tell it apart from a fresh record")
+      (t/is (= at (:revalidation-required-at (first due)))
+            "and the moment it was flagged is recorded")
+      (t/is (false? (:deleted? (first due)))
+            "it is not deleted either: someone has to decide"))))
+
+(t/deftest mm-6-the-revalidation-event-is-announced-once
+  (let [now (atom t0)
+        events (atom [])
+        store (mem/store {:clock (fn [] @now)
+                          :emit (fn [event] (swap! events conj event))})]
+    (write-as store (record))
+    (swap! now + cfg/memory-absolute-max-age-ms)
+    (mem/revalidation-required store (scope))
+    (mem/revalidation-required store (scope))
+    (t/is (= 1 (count @events))
+          "re-validation is announced once, not on every lookup")
+    (t/is (= :moca.event/MEMORY_REVALIDATION_REQUIRED
+             (:event-type (first @events))))
+    (t/is (= "tenant-a" (:tenant (first @events)))
+          "the event carries identifiers, never content")))
+
+(t/deftest mm-6-the-revalidation-listing-is-still-authorized
+  (let [{:keys [store advance!]} (movable-clock)]
+    (write-as store (record))
+    (advance! cfg/memory-absolute-max-age-ms)
+    (t/is (= [] (mem/revalidation-required store (scope :tenant "tenant-b")))
+          "stale is not the same as public: MM-1 still decides")
+    (t/is (= []
+             (mem/revalidation-required
+              store (scope :max-sensitivity :moca.sensitivity/PUBLIC)))
+          "nor above the caller's clearance")))
+
+;; ---- MM-6: the relevance floor ----
+
+(defn- scored-store
+  "A store whose relevance seam always returns `score`, so the floor can be
+   exercised without an embedding model."
+  [score]
+  (mem/store {:clock (constantly t0)
+              :relevance (fn [_record _criteria] score)}))
+
+(t/deftest mm-6-the-configured-relevance-floor-is-the-documented-one
+  (t/is (= 0.70 cfg/memory-min-relevance)
+        "records scoring below this are evicted rather than returned"))
+
+(t/deftest mm-6-a-record-below-the-relevance-floor-is-not-returned
+  (let [below (scored-store (- cfg/memory-min-relevance 0.01))
+        at (scored-store cfg/memory-min-relevance)
+        above (scored-store 0.95)]
+    (doseq [store [below at above]]
+      (write-as store (record)))
+
+    (t/is (= [] (mem/query below (scope)))
+          "below the floor the record is not surfaced at all")
+    (t/is (= [] (mem/retrieve below (scope)))
+          "the automatic path applies the same floor")
+    (t/is (= 1 (count (mem/query at (scope))))
+          "the floor is inclusive, so a record exactly at it survives")
+    (t/is (= 1 (count (mem/query above (scope))))
+          "and a clearly relevant record is returned")))
+
+(t/deftest mm-6-the-relevance-seam-sees-the-lookup-it-scores
+  (let [asked (atom nil)
+        store (mem/store {:clock (constantly t0)
+                          :relevance (fn [_record criteria]
+                                       (reset! asked criteria)
+                                       cfg/memory-min-relevance)})]
+    (write-as store (record))
+    (mem/query store (scope) {:resource "patient/1"})
+    (t/is (= {:resource "patient/1"} @asked)
+          "the scorer is asked about this lookup, not about relevance in the abstract")))
+
+(t/deftest mm-6-an-unconfigured-store-does-not-apply-a-floor
+  (let [store (mem/store {:clock (constantly t0)})]
+    (write-as store (record))
+    (t/is (= 1 (count (mem/query store (scope))))
+          "with no scorer there is no score to judge, so nothing is evicted")))
+
 ;; ---- MM-1, ID-3, T10: authorization happens in the query ----
 
 (t/deftest t10-a-tenant-b-query-does-not-yield-tenant-a-record

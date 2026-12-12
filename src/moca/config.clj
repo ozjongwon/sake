@@ -92,7 +92,7 @@
    it fails closed."
   500)
 
-;; ---- Memory (§MM-4) ----
+;; ---- Memory (§MM-4, §MM-6) ----
 
 (def default-sensitivity
   "Sensitivity label for a memory record written without one (§MM-4, §CF-2).
@@ -103,4 +103,27 @@
    someone else's principal or turn a forgotten expiry into a record that
    never dies."
   :moca.sensitivity/INTERNAL)
+
+(def memory-sliding-ttl-ms
+  "How long a memory record survives since it was last retrieved (§MM-6).
+
+   Refreshed by retrieval, so a record in use stays in use."
+  (* 90 24 3600 1000))
+
+(def memory-absolute-max-age-ms
+  "The ceiling a sliding TTL never extends (§MM-6).
+
+   Counted from creation and refreshed by nothing: a record fetched every day
+   would otherwise keep itself alive forever, which is the poisoning path the
+   requirement names. Past it the record is forced into re-validation rather
+   than returned as fresh."
+  (* 365 24 3600 1000))
+
+(def memory-min-relevance
+  "The score below which a record is not worth surfacing (§MM-6).
+
+   A floor, not a ranking: scores come from the store's relevance seam, and a
+   store with no seam has no score to compare, so it applies no floor rather
+   than inventing a judgement."
+  0.70)
 

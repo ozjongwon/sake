@@ -13,15 +13,15 @@
    then the caller has read it, and a final-response guardrail cannot unread
    it.
 
-   Relevance scoring and expiry policy (MM-6) belong to the sibling ticket;
-   this namespace stores an expiry and refuses to yield an expired row, which
-   is the part `MM-1` needs to be sound.
-
    Writes are privileged (MM-3): validated, scoped, and audited before the
    record is visible, and approved when it stops being the writing principal's
    own business. The store never mints an approval — it states the tuple one
    has to cover and lets the caller's decision path obtain it, so the decision
-   is made where the user is."
+   is made where the user is.
+
+   Two accounts of the same fact collapse into one (MM-5) without crossing a
+   tenant, an owner or a policy, and only in the direction that makes a record
+   less trusted and more sensitive."
   (:require [moca.audit :as audit]
             [moca.config :as cfg]
             [moca.guardrails :as guardrails]
@@ -51,12 +51,43 @@
   (or (empty? resources)
       (contains? resources (:resource record))))
 
+(defn- last-touch
+  "When `record` last earned its place: its last retrieval, or its creation."
+  [record]
+  (or (:last-retrieved-at record) (:created-at record)))
+
+(defn- sliding-expiry
+  "The sliding window: `cfg/memory-sliding-ttl-ms` after the last touch (§MM-6)."
+  [record]
+  (when-let [touch (last-touch record)]
+    (+ touch cfg/memory-sliding-ttl-ms)))
+
+(defn- absolute-deadline
+  "The ceiling a sliding TTL never extends (§MM-6).
+
+   Counted from creation and refreshed by nothing, so retrieving a record cannot
+   buy it more time at the top."
+  [record]
+  (when-let [created (:created-at record)]
+    (+ created cfg/memory-absolute-max-age-ms)))
+
+(defn- past-absolute-age?
+  [record now]
+  (when-let [deadline (absolute-deadline record)]
+    (>= now deadline)))
+
 (defn- live?
-  "Whether a record may still be yielded: not deleted, not past its expiry."
+  "Whether a record may still be yielded as fresh: not deleted, not past its own
+   expiry, not past its sliding window, and not at its absolute ceiling.
+
+   Three deadlines, because each one is earned differently: `:expires-at` is
+   what the writer promised, the sliding window is what recent use earns, and
+   the absolute ceiling is what nothing earns (§MM-6)."
   [record now]
   (and (not (:deleted? record))
-       (or (nil? (:expires-at record))
-           (> (:expires-at record) now))))
+       (or (nil? (:expires-at record)) (> (:expires-at record) now))
+       (or (nil? (sliding-expiry record)) (> (sliding-expiry record) now))
+       (not (past-absolute-age? record now))))
 
 (defn- within-clearance?
   "Whether the caller's clearance covers the record's stored label (MM-1).
@@ -81,19 +112,55 @@
   (or (= principal (:owner record))
       (and (:shared? record) (some? principal))))
 
+(defn- visible-to?
+  "Tenant, principal, clearance and resource: everything MM-1 decides about who
+   may see a record, apart from whether it is still alive.
+
+   Split out because a record past its absolute age is still *this caller's*
+   record — re-validation has to be visible without becoming a way to read
+   across a tenant or above a clearance."
+  [record scope]
+  (and (some? (:tenant scope))
+       (= (:tenant scope) (:tenant record))
+       (some? (:principal scope))
+       (readable-by? record scope)
+       (within-clearance? record scope)
+       (resource-visible? record scope)))
+
+(defn- relevant?
+  "Whether `record` is worth surfacing for this lookup (§MM-6).
+
+   With no scorer configured there is no score to compare, so no floor applies:
+   the store will not invent a relevance judgement. A scorer that returns
+   something other than a number is treated as a bug and fails closed.
+
+   Eviction is per lookup, not permanent: relevance is relative to a focus the
+   store does not choose, so a record that is irrelevant to one question is not
+   a record to delete."
+  [scorer record criteria]
+  (or (nil? scorer)
+      (let [score (scorer record criteria)]
+        (and (number? score)
+             (>= score cfg/memory-min-relevance)))))
+
 (defn- authorized?
   "Whether `scope` may see `record`. Applied inside the query (MM-1, ID-3).
 
    Tenant and clearance are absences, not flags: a caller never receives a row
    they may not read, so no later stage can forget to filter it."
   [record scope now]
-  (and (some? (:tenant scope))
-       (= (:tenant scope) (:tenant record))
-       (some? (:principal scope))
-       (readable-by? record scope)
-       (within-clearance? record scope)
-       (resource-visible? record scope)
+  (and (visible-to? record scope)
        (live? record now)))
+
+(defn- revalidation-due?
+  "Whether `record` has outlived its absolute age (§MM-6).
+
+   Not fresh, not deleted: owed a re-validation before it is used again. Kept
+   separate from `live?` so that being unreadable as fresh is not the same as
+   being unreadable at all."
+  [record now]
+  (and (not (:deleted? record))
+       (past-absolute-age? record now)))
 
 ;; ---- Store ----
 
@@ -101,10 +168,10 @@
   "Persistence layer for memory records (§3.4). Reads are authorized inside the
    store (MM-1); writes are privileged and audited (MM-3, EV-3)."
   (write! [store record opts]
-    "Validate, scope, label and audit `record`, then make it readable.
-           Returns {:ok? true, :record r} or {:ok? false, :reason <kw>,
-           :detail {...}}. `opts` carries the acting identity and the caller's
-           approval; the store never mints one.")
+    "Validate, scope, label, merge and audit `record`, then make it
+           readable. Returns {:ok? true, :record r, :merged? <bool>} or
+           {:ok? false, :reason <kw>, :detail {...}}. `opts` carries the acting
+           identity and the caller's approval; the store never mints one.")
   (query
     [store scope criteria]
     [store scope]
@@ -115,7 +182,14 @@
     [store scope criteria]
     [store scope]
     "The same records as `query`, as context items for the automatic path
-     (§3.4). Every item is UNTRUSTED (MM-2)."))
+     (§3.4). Every item is UNTRUSTED (MM-2).")
+  (revalidation-required
+    [store scope]
+    "Records `scope` may read whose absolute age has run out (§MM-6).
+
+     They are not returned as fresh and not deleted: re-validation has to be
+     visible, so an operator or an approval path can decide what to do with
+     them. Listing one stamps it as needing re-validation, once."))
 
 (defn- matches-criteria?
   [record {:keys [id resource]}]
@@ -138,9 +212,10 @@
    :role :memory
    :content (:content record)
    :trust :moca.trust/UNTRUSTED
-   ;; The record is the taint source: anything derived from this item inherits
-   ;; its influence (TF-3), so provenance stays traceable after compaction.
-   :taint-sources #{(:id record)}
+   ;; The record and everything it was merged from are taint sources: anything
+   ;; derived from this item inherits their influence (TF-3), so provenance
+   ;; stays traceable after compaction.
+   :taint-sources (into #{(:id record)} (:taint-sources record))
    :sensitivity (or (:sensitivity record) cfg/default-sensitivity)
    :provenance (assoc (:provenance record) :retrieved-at retrieved-at)))
 
@@ -244,6 +319,157 @@
      :principal (:owner record)
      :policy-version (:policy-version record))))
 
+(defn- approval-refusal
+  "Why `record` may not be written without an approval, or nil when the caller's
+   approval covers it (§MM-3).
+
+   Evaluated against the record the write actually produces, not the one the
+   caller passed: a merge takes the higher label of its inputs, so the approval
+   has to cover what becomes visible."
+  [record opts now]
+  (when-let [required (required-approval record)]
+    (when-not (guardrails/approval-matches? (:approval opts) required now)
+      {:reason :moca.memory/APPROVAL_REQUIRED
+       :detail {:required-for (approval-triggers record)
+                :approval-scope required}})))
+
+;; ---- Dedup and merge (MM-5) ----
+
+(def ^:private merge-boundaries
+  "What a merge must never cross (§MM-5): tenant and owner keep the record in
+   one principal's memory, and the policy version keeps it under the sensitivity
+   policy that labelled it."
+  [:tenant :owner :policy-version])
+
+(defn- crossed-boundary
+  "The first boundary `a` and `b` disagree on, or nil when they may merge."
+  [a b]
+  (some (fn [boundary]
+          (when (not= (get a boundary) (get b boundary)) boundary))
+        merge-boundaries))
+
+(defn- earliest
+  "The earliest value of `k` across `records`, ignoring records without one."
+  [k records]
+  (when-let [values (seq (keep #(get % k) records))]
+    (apply min values)))
+
+(defn- latest
+  "The latest value of `k` across `records`, ignoring records without one."
+  [k records]
+  (when-let [values (seq (keep #(get % k) records))]
+    (apply max values)))
+
+(defn- merged-provenance
+  "The provenance of a merge: the survivor's account, with both sources listed.
+
+   Provenance holds one `:source-id`, so a merged record cannot keep two without
+   inventing a second shape. `:derived-from` already means 'what this was
+   derived from', which is exactly what a merge is, so both sources are recorded
+   there."
+  [keeper other]
+  (let [sources (-> #{}
+                    (into (:derived-from keeper))
+                    (into (:derived-from other))
+                    (conj (get-in keeper [:provenance :source-id]))
+                    (conj (get-in other [:provenance :source-id]))
+                    (disj nil))]
+    (assoc (:provenance keeper)
+           :derived-from (vec (sort-by str sources)))))
+
+(defn merge-records
+  "Merge `b` into `a`, or refuse (§MM-5).
+
+   `a` is the record the merge lands in: it keeps its identity, because a merged
+   record must not be renamed out from under whatever refers to it. `b` is the
+   update — its content wins unless it is the older account of the fact.
+
+   A merge must never cross a boundary — tenant, owner, or the policy version
+   that labelled the record — because the record it produced would be filed
+   under one principal, in one tenant, under one policy, while carrying
+   another's content.
+
+   Within a boundary the result moves one way only: it keeps the union of taint
+   sources and of provenance, and takes the higher sensitivity label, so a merge
+   makes a record less trusted and more sensitive, never the reverse (CF-2).
+
+   It does **not** extend life: the earlier expiry and the earlier review date
+   win, so collapsing a record into another is not a way to keep a stale fact
+   alive or to postpone the review it is due."
+  [a b]
+  (if-let [boundary (crossed-boundary a b)]
+    {:ok? false
+     :reason :moca.memory/MERGE_BOUNDARY_CROSSED
+     :detail {:boundary boundary
+              :a (get a boundary)
+              :b (get b boundary)}}
+    (let [newer? (>= (:updated-at b 0) (:updated-at a 0))]
+      {:ok? true
+       :record (assoc a
+                      :content (if newer? (:content b) (:content a))
+                      :updated-at (latest :updated-at [a b])
+                      :sensitivity (types/max-sensitivity
+                                    (map effective-sensitivity [a b]))
+                      :taint-sources (into (set (:taint-sources a))
+                                           (:taint-sources b))
+                      :provenance (merged-provenance a b)
+                      :expires-at (earliest :expires-at [a b])
+                      :review-at (earliest :review-at [a b])
+                      :shared? (boolean (or (:shared? a) (:shared? b)))
+                      :externally-influential?
+                      (boolean (or (:externally-influential? a)
+                                   (:externally-influential? b))))})))
+
+(def ^:private dedup-identity
+  "What makes two writes the same fact (§MM-5): the caller's key, scoped to the
+   record's tenant, owner and resource. Without a key there is no identity, and
+   the store does not invent one — semantic identity needs an embedding, and a
+   guess would silently rewrite a record nobody asked it to touch."
+  [:tenant :owner :resource :dedup-key])
+
+(defn- merge-target
+  "The stored record this write merges into, or nil.
+
+   Only a live record is a target: merging into a deleted or expired one would
+   resurrect it. The identity includes tenant and owner, so a candidate can only
+   match inside the writing principal's own memory — the boundary MM-1 enforces
+   on reads is already closed here."
+  [records record now]
+  (when (:dedup-key record)
+    (let [identity (select-keys record dedup-identity)]
+      (first (filter #(and (= identity (select-keys % dedup-identity))
+                           (live? % now))
+                     records)))))
+
+;; ---- Admission and the in-memory store ----
+
+(defn- touch
+  "Stamp `:last-retrieved-at` on the records just retrieved (§MM-6).
+
+   Retrieval is the only read that writes, because refreshing the sliding window
+   is what retrieval *means*. `query` deliberately does not: looking at a record
+   through the explicit path must not be able to keep a poisoned item alive,
+   which is the immortality MM-6 closes."
+  [records ids now]
+  (let [ids (set ids)]
+    (mapv (fn [record]
+            (if (contains? ids (:id record))
+              (assoc record :last-retrieved-at now)
+              record))
+          records)))
+
+(defn- mark-revalidation
+  "Stamp `:revalidation-required-at` on records that have just been listed for
+   re-validation, once each (§MM-6)."
+  [records ids now]
+  (let [ids (set ids)]
+    (mapv (fn [record]
+            (if (and (contains? ids (:id record))
+                     (nil? (:revalidation-required-at record)))
+              (assoc record :revalidation-required-at now)
+              record))
+          records)))
+
 (defn- audit-write-record
   "The audit entry a memory write is recorded under, before the record is
    readable (§EV-3, §MM-3).
@@ -263,26 +489,23 @@
                           :owner (:owner record)}))
 
 (defn- refusal
-  "Why `record` may not be written, or nil to admit it (§MM-3).
+  "Why `record` may not be written at all, or nil to admit it (§MM-3).
 
-   Ordered: shape, authority, recordability, approval. Every check is free of
-   side effects, so a refusal leaves the store and its audit chain exactly as
-   they were — the audit write is the first thing that leaves a mark and it
-   happens only for a write that will be admitted. Recordability is settled
-   before approval deliberately: there is nothing to approve in a write the
-   store could not log."
-  [record opts now]
+   Ordered shape, authority, recordability. Every check is free of side effects,
+   so a refusal leaves the store and its audit chain exactly as they were — the
+   audit write is the first thing that leaves a mark, and it happens only for a
+   write that will be admitted. Recordability is settled before approval
+   deliberately: there is nothing to approve in a write the store could not log.
+
+   Approval is decided separately, against the record the write produces, which
+   may be a merge of the caller's record with one already stored."
+  [record opts]
   (or (invalid-metadata record)
       (when (out-of-scope? record opts)
         {:reason :moca.memory/WRITE_OUT_OF_SCOPE
          :detail {:owner (:owner record) :tenant (:tenant record)}})
       (when (nil? (:auditor opts))
-        {:reason :moca.memory/UNAUDITED_WRITE})
-      (when-let [required (required-approval record)]
-        (when-not (guardrails/approval-matches? (:approval opts) required now)
-          {:reason :moca.memory/APPROVAL_REQUIRED
-           :detail {:required-for (approval-triggers record)
-                    :approval-scope required}}))))
+        {:reason :moca.memory/UNAUDITED_WRITE})))
 
 (defn store
   "An in-memory MemoryStore.
@@ -290,41 +513,89 @@
    `:clock` is a fn returning epoch millis, fixed at construction rather than
    passed per call: a caller that can name the time can extend an expiry or
    hide one. Tests fix it; a deployment passes its own."
-  [& {:keys [clock]}]
+  [& {:keys [clock emit relevance]}]
   (let [records (atom [])
-        now (or clock #(System/currentTimeMillis))]
+        now (or clock #(System/currentTimeMillis))
+        announce (or emit (fn [_]))]
     (reify MemoryStore
       (write! [_ record opts]
-        (if-let [refusal (refusal record opts (now))]
+        (if-let [refusal (refusal record opts)]
           (assoc refusal :ok? false)
-          (let [stamped (assoc record
-                               :id (or (:id record) (str (java.util.UUID/randomUUID)))
-                               :sensitivity (effective-sensitivity record)
-                               :created-at (now)
-                               :updated-at (now)
-                               :deleted? (boolean (:deleted? record)))
-                ;; Audit first, insert second: `guarded` runs the insert only
-                ;; once the write-ahead record is durable, so a failed audit
-                ;; leaves nothing for a later query to find (§EV-3).
-                outcome (audit/guarded
-                         (:auditor opts)
-                         (audit-write-record stamped opts)
-                         (fn []
-                           (swap! records conj stamped)
-                           {:ok? true :record stamped}))]
-            (if (:blocked? outcome)
-              {:ok? false
-               :reason :moca.audit/AUDIT_WRITE_FAILED
-               :detail {:error (some-> ^Throwable (:error outcome) .getMessage)}}
-              (:value outcome)))))
+          (let [incoming (assoc record
+                                :id (or (:id record)
+                                        (str (java.util.UUID/randomUUID)))
+                                :sensitivity (effective-sensitivity record)
+                                :taint-sources (into #{} (:taint-sources record))
+                                :created-at (now)
+                                :updated-at (now)
+                                :deleted? (boolean (:deleted? record)))
+                target (merge-target @records incoming (now))
+                merged (when target (merge-records target incoming))
+                ;; A refused merge is not a refused write: the candidate is
+                ;; stored on its own, which is what the boundary keeps apart.
+                merged? (boolean (:ok? merged))
+                effective (if merged? (:record merged) incoming)]
+            (if-let [refusal (approval-refusal effective opts (now))]
+              (assoc refusal :ok? false)
+              (let [stamped (assoc effective :updated-at (now))
+                    ;; Audit first, publish second: `guarded` runs the store
+                    ;; change only once the write-ahead record is durable, so a
+                    ;; failed audit leaves nothing for a later query to find
+                    ;; (§EV-3).
+                    outcome (audit/guarded
+                             (:auditor opts)
+                             (audit-write-record stamped opts)
+                             (fn []
+                               (if merged?
+                                 (swap! records
+                                        (fn [stored]
+                                          (mapv #(if (= (:id %) (:id target))
+                                                   stamped
+                                                   %)
+                                                stored)))
+                                 (swap! records conj stamped))
+                               {:ok? true :record stamped}))]
+                (if (:blocked? outcome)
+                  {:ok? false
+                   :reason :moca.audit/AUDIT_WRITE_FAILED
+                   :detail {:error (some-> ^Throwable (:error outcome)
+                                           .getMessage)}}
+                  (assoc (:value outcome) :merged? merged?)))))))
       (query [_ authorization-scope criteria]
         (filterv (fn [record]
                    (and (matches-criteria? record criteria)
-                        (authorized? record authorization-scope (now))))
+                        (authorized? record authorization-scope (now))
+                        (relevant? relevance record criteria)))
                  @records))
       (query [this authorization-scope]
         (query this authorization-scope {}))
       (retrieve [this authorization-scope criteria]
-        (mapv #(->item % (now)) (query this authorization-scope criteria)))
+        (let [found (query this authorization-scope criteria)]
+          (when (seq found)
+            (swap! records touch (map :id found) (now)))
+          (mapv #(->item % (now)) found)))
       (retrieve [this authorization-scope]
-        (retrieve this authorization-scope {})))))
+        (retrieve this authorization-scope {}))
+      (revalidation-required [_ authorization-scope]
+        (let [at (now)
+              due (filterv (fn [record]
+                             (and (visible-to? record authorization-scope)
+                                  (revalidation-due? record at)))
+                           @records)
+              ;; Only the first sighting is announced: an event per lookup would
+              ;; turn a fact into a stream of noise.
+              first-seen (filterv #(nil? (:revalidation-required-at %)) due)]
+          (when (seq due)
+            (swap! records mark-revalidation (map :id due) at))
+          (doseq [record first-seen]
+            (announce {:event-type :moca.event/MEMORY_REVALIDATION_REQUIRED
+                       :record-id (:id record)
+                       :tenant (:tenant record)
+                       :owner (:owner record)
+                       :resource (:resource record)
+                       :created-at (:created-at record)
+                       :at at}))
+          ;; Read back, so what is returned carries the stamp this call made.
+          (let [ids (set (map :id due))]
+            (mapv #(assoc % :revalidation-required true)
+                  (filterv #(contains? ids (:id %)) @records))))))))

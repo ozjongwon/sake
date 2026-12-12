@@ -30,6 +30,7 @@
     :moca.event/SIDE_EFFECT
     :moca.event/AUDIT_WRITE_FAILED
     :moca.event/MEMORY_WRITE
+    :moca.event/MEMORY_REVALIDATION_REQUIRED
     :moca.event/STOP})
 
 (def audit-critical-event-types
