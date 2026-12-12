@@ -74,10 +74,67 @@ user=> (def item (cm/make-context-item
                :sensitivity :sake.sensitivity/INTERNAL}))
 #'user/item
 
-;; Run the full agent (will prompt for write approvals via stdin)
-user=> (let [[result rs ctx] (host/run-agent [item] "repl-run-1" "user" "default")]
-         (println "Result:" result)
-         (println "Status:" (:status rs)))
+;; Run the full agent (returns [result rs ctx])
+user=> (def [result rs ctx] (host/run-agent [item] "repl-run-1" "user" "default"))
+[LLM] calling deepseek-chat (15s timeout)...
+#'user/[result rs ctx]
+user=> result
+"I wrote hello.py..."
+user=> (:status rs)
+:sake.run/COMPLETED
+
+## Multi-turn from REPL (context accumulates)
+
+```clojure
+;; Continue the conversation — ctx carries prior tool results
+user=> (def item2 (cm/make-context-item
+              {:id "user-2" :role :user
+               :content "Now add a goodbye function to the same file"
+               :trust :sake.trust/USER
+               :taint-sources #{}
+               :provenance {:source-type :user-input}
+               :sensitivity :sake.sensitivity/INTERNAL}))
+#'user/item2
+user=> (def [result2 rs2 ctx2] (host/run-agent (conj ctx item2) "repl-run-1" "user" "default"))
+[LLM] calling deepseek-chat (15s timeout)...
+#'user/[result2 rs2 ctx2]
+```
+
+## Tracing the call path
+
+The agent runs through four seams. Trace them individually:
+
+| Seam | Function | What it does |
+|---|---|---|
+| `:build-request` | `host/build-request` | Serializes context + tools into LLM prompt |
+| `:llm-call` | `host/llm-call` → `provider/complete-deepseek` | Calls DeepSeek API |
+| `:dispatch-call` | `host/dispatch-call` → `dispatcher/dispatch` | Validates → authorizes → executes tool |
+| `:append-result` | `host/append-result` | Adds tool result to context as UNTRUSTED |
+
+Add a trace print to a seam:
+
+```clojure
+user=> (defn traced-build-request [ctx rs]
+         (println "[TRACE] build-request: items=" (count ctx))
+         (host/build-request ctx rs))
+#'user/traced-build-request
+```
+
+For full function tracing, add `clojure.tools.trace` to `deps.edn`:
+
+```clojure
+{:deps {org.clojure/clojure {:mvn/version "1.12.8"}
+        org.clojure/tools.trace {:mvn/version "1.2.0"}}}
+```
+
+```clojure
+user=> (require '[clojure.tools.trace :as trace])
+user=> (trace/trace-vars (var host/build-request)
+                         (var host/llm-call)
+                         (var host/dispatch-call)
+                         (var host/append-result))
+```
+
 ```
 
 ## Running as a standalone agent (requires DEEPSEEK_API_KEY)
