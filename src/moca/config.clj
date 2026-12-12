@@ -92,3 +92,15 @@
    it fails closed."
   500)
 
+;; ---- Memory (§MM-4) ----
+
+(def default-sensitivity
+  "Sensitivity label for a memory record written without one (§MM-4, §CF-2).
+
+   The only MM-4 field with a default: unlabelled internal data is INTERNAL.
+   Owner, tenant, provenance, expiry and deletion status are refused when
+   absent rather than guessed — a default would silently file a record under
+   someone else's principal or turn a forgotten expiry into a record that
+   never dies."
+  :moca.sensitivity/INTERNAL)
+

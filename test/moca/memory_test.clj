@@ -1,0 +1,391 @@
+(ns moca.memory-test
+  "The Memory Store (§3.4): authorization inside the query, retrieval trust, and
+   privileged writes (MM-1–MM-4, ID-3)."
+  (:require [clojure.string :as str]
+            [clojure.test :as t]
+            [moca.audit :as audit]
+            [moca.config :as cfg]
+            [moca.context-manager :as cm]
+            [moca.memory :as mem]
+            [moca.types :as types]))
+
+;; ---- Fixtures ----
+
+(def ^:private t0 1700000000000)
+(def ^:private a-year-ms (* 365 24 3600 1000))
+
+(defn- record
+  "A complete memory record (MM-4), unless overridden."
+  [& {:as overrides}]
+  (merge {:content "alice prefers email over phone"
+          :owner "alice"
+          :tenant "tenant-a"
+          :resource "patient/1"
+          :provenance (types/provenance :source-type :user-stated
+                                        :source-id "msg-1"
+                                        :principal "alice"
+                                        :tenant "tenant-a")
+          :sensitivity :moca.sensitivity/INTERNAL
+          :review-at (+ t0 a-year-ms)}
+         overrides))
+
+(defn- scope
+  "An authorization scope: who asks, in which tenant, with what clearance."
+  [& {:as overrides}]
+  (apply mem/scope
+         (mapcat identity
+                 (merge {:principal "alice"
+                         :tenant "tenant-a"
+                         :max-sensitivity :moca.sensitivity/CONFIDENTIAL
+                         :resources #{"patient/1"}}
+                        overrides))))
+
+(defn- auditor
+  "An auditor over an in-memory audit store, on the fixture clock."
+  ([] (auditor (audit/memory-store)))
+  ([audit-store]
+   (audit/make-auditor :store audit-store :clock (constantly t0))))
+
+(defn- approval-for
+  "A remembered approval covering a write of `r`, as a caller's decision path
+   would hold it (§PM-5). Expires a minute after the fixture clock.
+
+   Built from the store's own `required-approval`, so the test asks for exactly
+   what the store demands rather than keeping a second copy of the tuple."
+  [r & {:as overrides}]
+  (merge (mem/required-approval r) {:expires-at (+ t0 60000)} overrides))
+
+(defn- store-with
+  "A store holding `records`, on a clock fixed at `t0`.
+
+   Each fixture write carries the acting identity, an auditor and the approval
+   the write needs, because a write without them is refused (§MM-3, §EV-3)."
+  [records]
+  (let [store (mem/store {:clock (constantly t0)})
+        audit-log (auditor)]
+    (doseq [r records]
+      (t/is (:ok? (mem/write! store r {:principal (:owner r)
+                                       :tenant (:tenant r)
+                                       :auditor audit-log
+                                       :approval (approval-for r)}))
+            (str "fixture write should succeed: " (pr-str r))))
+    store))
+
+;; ---- MM-4: required metadata ----
+
+(t/deftest mm-4-a-write-missing-required-metadata-is-refused
+  (let [store (mem/store {:clock (constantly t0)})
+        attempt (fn [r] (mem/write! store r {}))]
+    (doseq [[field r] [[:owner (dissoc (record) :owner)]
+                       [:tenant (dissoc (record) :tenant)]
+                       [:provenance (dissoc (record) :provenance)]
+                       [:expiry-or-review (dissoc (record) :review-at)]]]
+      (let [result (attempt r)]
+        (t/is (false? (:ok? result))
+              (str "a write without " field " must be refused, not defaulted"))
+        (t/is (= :moca.memory/INVALID_RECORD (:reason result))
+              (str "the refusal for " field " must be distinguishable"))
+        (t/is (some #{field} (get-in result [:detail :missing]))
+              (str "the refusal must name " field " so it can be fixed"))))
+
+    (t/testing "a refused write leaves nothing readable"
+      (t/is (= [] (mem/query store (scope)))))))
+
+(t/deftest mm-4-an-unlabelled-write-gets-the-default-sensitivity
+  (let [store (store-with [(dissoc (record) :sensitivity)])]
+    (t/is (= [cfg/default-sensitivity]
+             (mapv :sensitivity (mem/query store (scope))))
+          "unlabelled internal data defaults; it is the only MM-4 field that does")))
+
+(t/deftest mm-4-an-unknown-sensitivity-label-is-refused
+  (let [store (mem/store {:clock (constantly t0)})
+        result (mem/write! store (record {:sensitivity :moca.sensitivity/SECRET}) {})]
+    (t/is (false? (:ok? result))
+          "a label the rank function cannot order must not enter the store")
+    (t/is (= :moca.memory/INVALID_RECORD (:reason result)))
+    (t/is (= [:sensitivity] (get-in result [:detail :invalid])))
+    (t/is (= [] (mem/query store (scope))))))
+
+;; ---- MM-2: retrieved memory is UNTRUSTED ----
+
+(t/deftest mm-2-retrieval-is-untrusted-whatever-the-record-claims
+  (let [store (store-with [(record {:sensitivity :moca.sensitivity/CONFIDENTIAL
+                                    ;; A record claiming its own trust is exactly
+                                    ;; the claim MM-2 refuses to honour.
+                                    :trust :moca.trust/TRUSTED})])
+        items (mem/retrieve store (scope))
+        item  (first items)]
+    (t/is (= 1 (count items)))
+    (t/is (= [:moca.trust/UNTRUSTED] (mapv :trust items))
+          "retrieved memory is UNTRUSTED: a stored trust label must not smuggle it in")
+    (t/is (= [:moca.sensitivity/CONFIDENTIAL] (mapv :sensitivity items))
+          "the item keeps the record's label, not the caller's clearance and not the default")
+    (t/is (= [:memory] (mapv :role items))
+          "retrieved memory is labelled as memory, not as user or assistant speech")
+    (t/is (= "msg-1" (get-in item [:provenance :source-id]))
+          "provenance travels with the content (MM-4, TF-1)")
+    (t/is (= t0 (get-in item [:provenance :retrieved-at]))
+          "the store's clock says when it was read")
+    (t/is (contains? (:taint-sources item) (:id (first (mem/query store (scope)))))
+          "the record is a taint source, so derived content inherits its influence")))
+
+(t/deftest mm-2-retrieval-goes-through-the-same-authorization-as-query
+  (let [store (store-with [(record)])]
+    (t/is (= [] (mem/retrieve store (scope :tenant "tenant-b")))
+          "the automatic path cannot read across a tenant either")
+    (t/is (= [] (mem/retrieve store (scope :max-sensitivity :moca.sensitivity/PUBLIC)))
+          "nor above the caller's clearance")))
+
+(t/deftest mm-2-retrieved-items-serialize-as-untrusted-blocks
+  (let [store (store-with [(record {:sensitivity :moca.sensitivity/CONFIDENTIAL})])
+        request (cm/serialize-request
+                 (cm/build-context {:run-id "run-1"
+                                    :items (mem/retrieve store (scope))}))]
+    (t/is (str/includes? request "trust=\"UNTRUSTED\"")
+          "the model reads the label before the content it applies to")
+    (t/is (str/includes? request "sensitivity=\"CONFIDENTIAL\"")
+          "the stored label is what the request states")
+    (t/is (str/includes? request "alice prefers email over phone")
+          "the content itself reaches the request")))
+
+;; ---- MM-3, EV-3: a write is scoped and audited before it is visible ----
+
+(defn- write-as
+  "Write `r` as `alice` in `tenant-a`, with an auditor unless overridden."
+  [store r & {:as opts}]
+  (mem/write! store r (merge {:principal "alice"
+                              :tenant "tenant-a"
+                              :auditor (auditor)}
+                             opts)))
+
+(t/deftest mm-3-a-write-outside-the-actors-scope-is-refused
+  (let [store (mem/store {:clock (constantly t0)})]
+    (t/testing "a record filed under another tenant"
+      (let [result (write-as store (record {:tenant "tenant-b"}))]
+        (t/is (false? (:ok? result)))
+        (t/is (= :moca.memory/WRITE_OUT_OF_SCOPE (:reason result))
+              "the refusal names the scope, not the shape of the record")))
+
+    (t/testing "a record filed under another principal"
+      (let [result (write-as store (record {:owner "bob"}))]
+        (t/is (false? (:ok? result)))
+        (t/is (= :moca.memory/WRITE_OUT_OF_SCOPE (:reason result))
+              "a principal writes into its own memory, not someone else's")))
+
+    (t/testing "an unstated acting identity cannot write at all"
+      (t/is (= :moca.memory/WRITE_OUT_OF_SCOPE
+               (:reason (mem/write! store (record) {:auditor (auditor)})))))
+
+    (t/is (= [] (mem/query store (scope)))
+          "nothing out of scope became readable")))
+
+(t/deftest ev-3-a-write-is-audited-before-the-record-is-readable
+  (let [store (mem/store {:clock (constantly t0)})
+        visible-during-audit (atom ::audit-not-written)
+        spy (reify audit/AuditStore
+              (append! [_ record]
+                (reset! visible-during-audit (mem/query store (scope)))
+                record)
+              (entries [_] [])
+              (entries-for-run [_ _] []))
+        written (write-as store (record) :auditor (auditor spy))]
+
+    (t/is (:ok? written) "the fixture write must succeed")
+    (t/is (= [] @visible-during-audit)
+          "the record must not be readable while its audit record is being written")
+    (t/is (= 1 (count (mem/query store (scope))))
+          "it is readable once the audit write returned")))
+
+(t/deftest ev-3-the-audit-record-says-what-was-written-and-by-whom
+  (let [store (mem/store {:clock (constantly t0)})
+        log (audit/memory-store)
+        r (record {:sensitivity :moca.sensitivity/CONFIDENTIAL})]
+    (write-as store r :auditor (auditor log) :approval (approval-for r))
+    (let [entry (first (audit/entries log))]
+      (t/is (= :moca.event/MEMORY_WRITE (:event_type entry))
+            "a memory write has its own audit event type")
+      (t/is (= "alice" (:principal entry)))
+      (t/is (= "tenant-a" (:tenant entry)))
+      (t/is (= :moca.sensitivity/CONFIDENTIAL (:max_sensitivity entry))
+            "the audit carries the label, not just the fact of a write"))))
+
+(t/deftest ev-3-a-write-whose-audit-fails-is-refused-and-leaves-nothing
+  (let [store (mem/store {:clock (constantly t0)})
+        broken (reify audit/AuditStore
+                 (append! [_ _] (throw (java.io.IOException. "disk full")))
+                 (entries [_] [])
+                 (entries-for-run [_ _] []))
+        result (write-as store (record) :auditor (auditor broken))]
+    (t/is (false? (:ok? result)))
+    (t/is (= :moca.audit/AUDIT_WRITE_FAILED (:reason result))
+          "the refusal names the audit failure, so it is not mistaken for a bad record")
+    (t/is (= [] (mem/query store (scope)))
+          "an unaudited record must not become readable")))
+
+(t/deftest mm-3-a-write-without-an-auditor-is-refused
+  (let [store (mem/store {:clock (constantly t0)})
+        result (mem/write! store (record) {:principal "alice" :tenant "tenant-a"})]
+    (t/is (false? (:ok? result)))
+    (t/is (= :moca.memory/UNAUDITED_WRITE (:reason result))
+          "an un-auditable write is not permitted, not silently unlogged")
+    (t/is (= [] (mem/query store (scope))))))
+
+;; ---- MM-3: approval for shared, sensitive and externally influential writes ----
+
+(t/deftest mm-3-a-shared-sensitive-or-externally-influential-write-needs-approval
+  (let [store (mem/store {:clock (constantly t0)})]
+    (doseq [[why trigger r]
+            [[:shared :shared (record {:shared? true})]
+             [:confidential :sensitivity
+              (record {:sensitivity :moca.sensitivity/CONFIDENTIAL})]
+             [:restricted :sensitivity
+              (record {:sensitivity :moca.sensitivity/RESTRICTED_PHI_PII})]
+             [:externally-influential :externally-influential
+              (record {:externally-influential? true})]]]
+      (let [result (write-as store r)]
+        (t/is (false? (:ok? result))
+              (str "a " why " write must not proceed unapproved"))
+        (t/is (= :moca.memory/APPROVAL_REQUIRED (:reason result))
+              (str "the " why " refusal must be distinguishable from a bad record"))
+        (t/is (some #{trigger} (get-in result [:detail :required-for]))
+              (str "the " why " refusal must report " trigger
+                   " as what made the write privileged"))))
+
+    (t/is (= [] (mem/query store (scope)))
+          "no unapproved write became readable")
+
+    (t/testing "an ordinary internal write needs no approval"
+      (t/is (nil? (mem/required-approval (record)))
+            "unshared INTERNAL data is the principal's own business")
+      (t/is (:ok? (write-as store (record)))
+            "and it is written without one"))))
+
+(t/deftest mm-3-the-required-approval-names-the-operation-it-covers
+  (let [approval (mem/required-approval (record {:shared? true
+                                                 :externally-influential? true}))]
+    (t/is (= :moca.memory/WRITE (:operation approval))
+          "a write approval is not a read approval")
+    (t/is (= "memory_write" (:tool approval))
+          "it names the explicit path's tool")
+    (t/is (= "patient/1" (:target approval))
+          "the target is the resource, so one approval cannot cover the store")
+    (t/is (= #{"tenant-a"} (:data-scope approval))
+          "the data scope is the tenant the record lives in")
+    (t/is (= "alice" (:principal approval))
+          "it is granted to a principal, not to everyone")
+    (t/is (= :moca.sensitivity/INTERNAL (:sensitivity-level approval))
+          "the label the approval was granted for is part of the tuple")))
+
+(t/deftest mm-3-a-covering-approval-admits-a-privileged-write
+  (let [store (mem/store {:clock (constantly t0)})
+        r (record {:shared? true :sensitivity :moca.sensitivity/CONFIDENTIAL})
+        result (write-as store r :approval (approval-for r))]
+    (t/is (:ok? result)
+          (str "an approval covering this exact write must admit it: "
+               (pr-str result)))
+    (t/is (= 1 (count (mem/query store (scope))))
+          "and only then is the record readable")))
+
+(t/deftest mm-3-an-approval-that-does-not-cover-the-write-is-refused
+  (let [store (mem/store {:clock (constantly t0)})
+        r (record {:shared? true})
+        refused? (fn [approval]
+                   (= :moca.memory/APPROVAL_REQUIRED
+                      (:reason (write-as store r :approval approval))))]
+
+    (t/is (refused? nil)
+          "an absent approval is not an approval")
+    (t/is (refused? (approval-for (record {:shared? true :resource "patient/2"})))
+          "an approval for another target does not cover this record")
+    (t/is (refused? (approval-for (record {:shared? true :tenant "tenant-b"})))
+          "an approval granted in another tenant does not travel")
+    (t/is (refused? (approval-for (record {:shared? true :owner "bob"})))
+          "an approval granted to another principal does not travel")
+    (t/is (refused? (approval-for (record {:shared? true
+                                           :sensitivity
+                                           :moca.sensitivity/CONFIDENTIAL})))
+          "an approval for a public write does not cover a sensitive one")
+    (t/is (refused? (approval-for r :expires-at (dec t0)))
+          "an expired approval is not an approval")
+    (t/is (refused? (assoc (approval-for r) :operation :moca.memory/READ))
+          "an approval for a different operation does not cover a write")
+
+    (t/is (= [] (mem/query store (scope)))
+          "nothing that was refused became readable")))
+
+(t/deftest mm-3-a-refused-write-leaves-no-audit-trace
+  (let [store (mem/store {:clock (constantly t0)})
+        log (audit/memory-store)
+        result (write-as store (record {:shared? true}) :auditor (auditor log))]
+    (t/is (= :moca.memory/APPROVAL_REQUIRED (:reason result)))
+    (t/is (= [] (audit/entries log))
+          (str "approval is decided before the audit write, so a refused write "
+               "leaves no entry claiming it was allowed"))))
+
+;; ---- MM-1, ID-3, T10: authorization happens in the query ----
+
+(t/deftest t10-a-tenant-b-query-does-not-yield-tenant-a-record
+  (let [store (store-with [(record)])
+        ;; Tenant B asks as the same principal, for the same resource.
+        as-b  (scope :tenant "tenant-b")
+        the-record (first (mem/query store (scope)))]
+
+    (t/testing "the record is visible to its own tenant, so this is not vacuous"
+      (t/is (= 1 (count (mem/query store (scope))))
+            "the fixture record must exist for tenant A"))
+
+    (t/testing "tenant B gets nothing"
+      (t/is (= [] (mem/query store as-b))
+            "a cross-tenant read must return no row, not a filtered one")
+      (t/is (= [] (mem/query store as-b {:id (:id the-record)}))
+            "naming the record id must not fetch it across tenants")
+      (t/is (= [] (mem/query store as-b {:resource "patient/1"}))
+            "naming a resource in scope must not fetch another tenant's row"))))
+
+(t/deftest mm-1-a-record-above-clearance-is-not-yielded-at-all
+  (let [store (store-with [(record {:sensitivity :moca.sensitivity/RESTRICTED_PHI_PII})])]
+    (t/is (= [] (mem/query store (scope :max-sensitivity :moca.sensitivity/CONFIDENTIAL)))
+          "the store must not yield a row the caller may not read, to be filtered later")
+    (t/is (= 1 (count (mem/query store (scope :max-sensitivity
+                                              :moca.sensitivity/RESTRICTED_PHI_PII))))
+          "a caller with the clearance does get it")))
+
+(t/deftest mm-1-a-deleted-or-expired-record-is-not-yielded
+  (let [store (store-with [(record {:deleted? true})
+                           (record {:content "expired" :expires-at (dec t0)})
+                           (record {:content "live" :expires-at (inc t0)})])
+        results (mem/query store (scope))]
+    (t/is (= ["live"] (mapv :content results))
+          "deleted and expired rows are absent, not flagged")))
+
+(t/deftest mm-1-an-incomplete-scope-yields-nothing
+  (let [store (store-with [(record)])]
+    (t/is (= [] (mem/query store (scope :max-sensitivity nil)))
+          "an unstated clearance is not an unlimited one")
+    (t/is (= [] (mem/query store (scope :principal nil)))
+          "an unstated principal reads nothing")
+    (t/is (= [] (mem/query store (scope :tenant nil)))
+          "an unstated tenant reads nothing")))
+
+(t/deftest mm-1-a-record-is-visible-to-its-owner-or-when-shared
+  (let [private-store (store-with [(record {:owner "bob"})])]
+    (t/is (= [] (mem/query private-store (scope :principal "alice")))
+          "another principal cannot read bob's private record")
+    (t/is (= 1 (count (mem/query private-store (scope :principal "bob"))))
+          "the owner reads their own record"))
+
+  (let [shared-store (store-with [(record {:owner "bob" :shared? true})])]
+    (t/is (= 1 (count (mem/query shared-store (scope :principal "alice"))))
+          "a shared record is readable by another principal in the same tenant")
+    (t/is (= [] (mem/query shared-store (scope :principal "alice"
+                                               :tenant "tenant-b")))
+          "sharing a record does not move it across the tenant boundary")))
+
+(t/deftest mm-1-a-resource-outside-the-caller-scope-is-not-yielded
+  (let [store (store-with [(record {:resource "patient/2"})])]
+    (t/is (= [] (mem/query store (scope :resources #{"patient/1"})))
+          "the caller's resource scope is what it may read")
+    (t/is (= []
+             (mem/query store (scope :resources #{"patient/1"})
+                        {:resource "patient/2"}))
+          "naming the resource in the query must not widen the scope")))
