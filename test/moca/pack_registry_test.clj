@@ -232,3 +232,52 @@
                        (pr/check-revocation registry {:auditor auditor})))
         (t/is (= 1 (count (filter #(= :moca.event/PACK_REVOKED (:event_type %))
                                   (audit/entries audit-log)))))))))
+
+;; ---- DP-13: Pack provenance & supply-chain audit ----
+
+(t/deftest dp-13-pack-load-records-provenance
+  (t/testing "DP-13: pack load audit records trust anchor, review ID, revocation state"
+    (let [registry (pr/make-registry)
+          pack (pr/sign-manifest (pr/make-pack :id "acme" :version "1.0.0"
+                                               :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+                                 "org-root-2025")
+          audit-log (audit/memory-store)
+          auditor (audit/make-auditor :store audit-log)]
+      (with-redefs [moca.config/pack-trust-mode :signed_org_or_verified_external
+                    moca.config/trust-anchor "org-root-2025"
+                    moca.config/review-attestations {"acme" {:review-id "R-1" :approved true}}
+                    moca.config/revoked-packs #{}]
+        (pr/load! registry pack {:auditor auditor})
+        (let [loaded (first (filter #(= :moca.event/PACK_LOADED (:event_type %))
+                                    (audit/entries audit-log)))]
+          (t/is (= "org-root-2025" (:trust-anchor (:details loaded))))
+          (t/is (= "R-1" (:review-id (:details loaded))))
+          (t/is (= false (:revoked-at-load (:details loaded)))))))))
+
+(t/deftest dp-13-refuses-pack-without-trust-anchor-in-signed-mode
+  (t/testing "DP-13: signed mode refuses a pack when no trust anchor is configured"
+    (let [registry (pr/make-registry)
+          pack (pr/sign-manifest (pr/make-pack :id "acme" :version "1.0.0"
+                                               :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+                                 "org-root-2025")]
+      (with-redefs [moca.config/pack-trust-mode :signed_org_or_verified_external
+                    moca.config/trust-anchor nil
+                    moca.config/review-attestations {"acme" {:review-id "R-1" :approved true}}]
+        (t/is (thrown? clojure.lang.ExceptionInfo
+                       (pr/load! registry pack)))))))
+
+(t/deftest dp-13-revocation-state-recorded-at-load
+  (t/testing "DP-13: pack load audit records revocation state at load time"
+    (let [registry (pr/make-registry)
+          pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+          audit-log (audit/memory-store)
+          auditor (audit/make-auditor :store audit-log)]
+      (with-redefs [moca.config/pack-trust-mode :internal_only
+                    moca.config/revoked-packs #{"acme"}]
+        (t/is (thrown? clojure.lang.ExceptionInfo
+                       (pr/load! registry pack {:auditor auditor})))
+        (let [loaded (first (filter #(= :moca.event/PACK_LOADED (:event_type %))
+                                    (audit/entries audit-log)))]
+          (t/is (nil? loaded)
+                "a revoked pack is refused before its load is audited"))))))

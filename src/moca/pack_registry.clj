@@ -273,7 +273,11 @@
 
 (defn- audit-load!
   "Record a pack load (§TL-4, §OB-5). Fails closed: a pack whose registration
-   cannot be audited is not loaded."
+   cannot be audited is not loaded.
+
+   Records pack provenance (§DP-13): trust anchor, review ID, and revocation
+   state at load time, so every loaded pack version, trust anchor, review ID,
+   and revocation state is auditable."
   [registry pack opts]
   (if-let [auditor (:auditor opts)]
     (let [result (audit/guarded
@@ -283,7 +287,10 @@
                                 :details {:pack-id (:id pack)
                                           :version (:version pack)
                                           :digest (:digest pack)
-                                          :kernel-api (:kernel_api pack)})
+                                          :kernel-api (:kernel_api pack)
+                                          :trust-anchor (:trust-anchor opts)
+                                          :review-id (:review-id opts)
+                                          :revoked-at-load (:revoked-at-load opts)})
                   (fn [] registry))]
       (if (:blocked? result)
         (throw (ex-info "Pack load could not be audited"
@@ -308,6 +315,9 @@
   (verify-digest pack)
   ;; DP-12: pack trust anchor, review & revocation
   (when (= :signed_org_or_verified_external cfg/pack-trust-mode)
+    (when (nil? cfg/trust-anchor)
+      (throw (ex-info "Pack trust anchor not configured in signed mode"
+                      {:type :missing-trust-anchor :pack-id (:id pack)})))
     (verify-manifest-signature pack cfg/trust-anchor)
     (when-not (some? (get cfg/review-attestations (:id pack)))
       (throw (ex-info (str "Pack " (:id pack) " has no review attestation")
@@ -342,8 +352,16 @@
                        :pack-id (:id pack)
                        :loaded (:version existing)
                        :offered (:version pack)}))))
-  (let [tool-names (map #(namespaced-tool-name pack (:name %)) (:tools pack))]
-    (audit-load! registry pack {:auditor auditor :principal principal})
+  (let [tool-names (map #(namespaced-tool-name pack (:name %)) (:tools pack))
+        trust-anchor (when (= :signed_org_or_verified_external cfg/pack-trust-mode)
+                       cfg/trust-anchor)
+        review-id (get-in cfg/review-attestations [(:id pack) :review-id])
+        revoked-at-load (contains? cfg/revoked-packs (:id pack))]
+    (audit-load! registry pack {:auditor auditor
+                                :principal principal
+                                :trust-anchor trust-anchor
+                                :review-id review-id
+                                :revoked-at-load revoked-at-load})
     (swap! (:packs registry) conj pack)
     (swap! (:loaded-tool-names registry) #(into % (set tool-names)))
     registry))
