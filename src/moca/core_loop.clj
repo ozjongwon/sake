@@ -14,7 +14,8 @@
    notices in the context and the loop offers an Ask-class pause."
   (:require [moca.compaction :as cp]
             [moca.config :as cfg]
-            [moca.memory :as mem]))
+            [moca.memory :as mem]
+            [moca.types :as types]))
 
 (defn stop-condition-reached?
   "CL-2: enforce stop conditions — max iterations, consecutive violation/error
@@ -110,7 +111,14 @@
                   {:ctx ctx
                    :rs (assoc rs
                               :status :moca.run/COMPLETED
-                              :final-response (:answer response))
+                              :final-response (:answer response)
+                              ;; CF-2: assistant response inherits the max
+                              ;; sensitivity of the context items it was
+                              ;; derived from, at derivation time.
+                              :final-response-sensitivity
+                              (or (apply types/derived-sensitivity
+                                         (keep :sensitivity ctx))
+                                  :moca.sensitivity/INTERNAL))
                    :result (:answer response)
                    :stopped? true}
 

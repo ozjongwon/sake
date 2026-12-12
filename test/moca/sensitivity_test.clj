@@ -1,12 +1,13 @@
 (ns moca.sensitivity-test
-  "CF-1 [P3]: every context item, memory record, and tool output carries a
-   sensitivity label assigned by trusted harness code, classifiers, or
-   authorized data-source metadata at ingestion; unlabelled data defaults to
-   cfg/default-sensitivity (§CF-1 of docs/ARCHITECTURE.md, Stage 6 item 1)."
+  "CF-1 [P3] and CF-2 [P3]: CF-1 assigns sensitivity labels at ingestion via
+   classifiers; CF-2 propagates the max sensitivity of contributing inputs to
+   derived artifacts at derivation time (§CF-1, §CF-2 of docs/ARCHITECTURE.md,
+   Stage 6 items 1-2)."
   (:require [clojure.test :as t]
             [moca.audit :as audit]
             [moca.config :as cfg]
             [moca.context-manager :as cm]
+            [moca.core-loop :as loop]
             [moca.memory :as mem]
             [moca.sensitivity :as sensitivity]
             [moca.tools :as tools]
@@ -172,3 +173,54 @@
                                                    :content "ignored"})]
       (t/is (= :succeeded (:status result)))
       (t/is (= :moca.sensitivity/INTERNAL (:sensitivity result))))))
+
+;; ---- CF-2: monotonic sensitivity propagation ----
+
+(def ^:private loop-rs
+  (types/run-state :run-id "r1" :principal "p1" :tenant "t1"
+                   :mode :moca.mode/EDIT :status :moca.run/RUNNING
+                   :iteration 0))
+
+(def ^:private loop-config
+  {:max-iterations 10
+   :max-consecutive-violations 3
+   :max-consecutive-errors 3})
+
+(defn- loop-seams
+  "Minimal seams: build-request then llm-call returns FINAL_ANSWER."
+  [llm-response]
+  {:build-request (fn [ctx rs] {:msgs []})
+   :llm-call (constantly llm-response)
+   :execute-call (constantly {:status :succeeded :content "result"})
+   :validate-call (constantly {:ok true})
+   :authorize-call (constantly {:effect :moca.decision/ALLOW})
+   :append-result (fn [ctx result] (conj ctx result))
+   :compact (constantly [])
+   :summarize (constantly "short summary")
+   :memory-store nil})
+
+(t/deftest cf-2-final-answer-inherits-max-sensitivity
+  (t/testing "CF-2: assistant response takes max sensitivity of context items"
+    (let [seams (loop-seams {:kind :moca.response/FINAL_ANSWER :answer "the answer"})
+          ctx   [{:sensitivity :moca.sensitivity/PUBLIC :content "public item"}
+                 {:sensitivity :moca.sensitivity/RESTRICTED_PHI_PII :content "phi item"}]
+          [result rs] (loop/run-harness ctx loop-rs loop-config seams)]
+      (t/is (= :moca.sensitivity/RESTRICTED_PHI_PII
+               (:final-response-sensitivity rs))
+            "final answer carries the max sensitivity of its contributing inputs"))))
+
+(t/deftest cf-2-final-answer-defaults-to-internal-with-empty-context
+  (t/testing "CF-2: empty context yields INTERNAL for the final answer"
+    (let [seams (loop-seams {:kind :moca.response/FINAL_ANSWER :answer "the answer"})
+          [result rs] (loop/run-harness [] loop-rs loop-config seams)]
+      (t/is (= :moca.sensitivity/INTERNAL
+               (:final-response-sensitivity rs))))))
+
+(t/deftest cf-2-final-answer-no-sensitive-items-stays-low
+  (t/testing "CF-2: all-public context yields PUBLIC for the final answer"
+    (let [seams (loop-seams {:kind :moca.response/FINAL_ANSWER :answer "the answer"})
+          ctx   [{:sensitivity :moca.sensitivity/PUBLIC :content "a"}
+                 {:sensitivity :moca.sensitivity/PUBLIC :content "b"}]
+          [result rs] (loop/run-harness ctx loop-rs loop-config seams)]
+      (t/is (= :moca.sensitivity/PUBLIC
+               (:final-response-sensitivity rs))))))
