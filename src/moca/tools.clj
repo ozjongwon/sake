@@ -91,6 +91,18 @@
          (concat opts [:canonicalize-fn
                       (fn [args] (update args :path canonicalize-path))])))
 
+(defn write-file-tool
+  "Build the first side-effecting tool enabled against real systems (G3).
+
+   WRITE risk, :write operation, full idempotency support (CK-5).
+   Path is canonicalized before authorization and execution (TB-2, TB-3).
+   Output is UNTRUSTED by default and flows through the output pipeline
+   (redact → scan → label → cap; OF-1–OF-6, TL-2)."
+  [name & opts]
+  (apply make-tool name
+         (concat opts [:canonicalize-fn
+                      (fn [args] (update args :path canonicalize-path))])))
+
 (defn tool-execute [tool args]
   "Execute the tool in the sandbox (TL-3). Returns ToolResult with trust=UNTRUSTED."
   (let [result ((:execute-fn tool) args)]

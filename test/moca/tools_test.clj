@@ -17,6 +17,80 @@
                   :idempotency-support :none]
                  extra)))
 
+(defn make-write-file-tool [& extra]
+  (apply tools/write-file-tool :write-file
+         (concat [:schema {:type :object
+                           :properties {:path {:type :string}
+                                        :content {:type :string}}
+                           :required #{:path :content}
+                           :additional-properties false}
+                  :risk :moca.tool/WRITE
+                  :operation :write
+                  :scopes #{[:write :*]}
+                  :timeout-ms 1000
+                  :idempotency-support :full]
+                 extra)))
+
+;; ---- G3: first side-effecting tool declaration (write_file) ----
+
+(t/deftest g3-write-file-tool-is-write-risk
+  (t/testing "write_file tool declares WRITE risk, not DESTRUCTIVE or EXTERNAL_EFFECT"
+    (let [tool (make-write-file-tool)]
+      (t/is (= :moca.tool/WRITE (:risk tool)))
+      (t/is (not= :moca.tool/DESTRUCTIVE (:risk tool)))
+      (t/is (not= :moca.tool/EXTERNAL_EFFECT (:risk tool))))))
+
+(t/deftest g3-write-file-tool-operation-is-write
+  (t/testing "write_file tool declares :write as its operation (ID-4 scope)"
+    (let [tool (make-write-file-tool)]
+      (t/is (= :write (:operation tool))))))
+
+(t/deftest g3-write-file-tool-idempotency-support-full
+  (t/testing "write_file tool supports full idempotency (CK-5)"
+    (let [tool (make-write-file-tool)]
+      (t/is (= :full (:idempotency-support tool))))))
+
+(t/deftest g3-write-file-tool-schema-requires-path-and-content
+  (t/testing "write_file schema requires :path and :content and rejects extra fields"
+    (let [tool (make-write-file-tool)]
+      (t/is (= #{:path :content} (:required (:schema tool))))
+      (t/is (false? (:additional-properties (:schema tool))))
+      (t/is (thrown? clojure.lang.ExceptionInfo
+                     (tools/tool-validate tool {:path "/workspace/out.txt" :content "hi" :extra "x"}))))))
+
+(t/deftest g3-write-file-tool-scopes-cover-write-on-workspace
+  (t/testing "write_file scopes cover [operation resource] grants for workspace writes"
+    (let [tool (make-write-file-tool)
+          write-scopes (filter #(= :write (first %)) (:scopes tool))]
+      (t/is (not (nil? write-scopes)))
+      (let [[op resource] (first write-scopes)]
+        (t/is (or (= :* resource)
+                  (re-matches #"^/workspace/" (str resource))))))))
+
+(t/deftest g3-write-file-tool-executes-through-pipeline
+  (t/testing "executing write_file through the pipeline returns an UNTRUSTED ToolResult"
+    (let [tool (make-write-file-tool
+                :execute-fn (fn [args]
+                              {:status :succeeded
+                               :content (str "wrote " (count (:content args)) " bytes to " (:path args))}))
+          result (tools/execute-and-pipeline tool {:path "/workspace/out.txt" :content "hello"})]
+      (t/is (= :succeeded (:status result)))
+      (t/is (= :moca.trust/UNTRUSTED (:trust result)))
+      (t/is (= :moca.sensitivity/INTERNAL (:sensitivity result)))
+      (t/is (= {:source-type :tool-result :source-id :write-file} (:provenance result))))))
+
+(t/deftest g3-write-file-tool-redacts-secrets-in-content
+  (t/testing "write_file output redacts secret-like patterns in written content (OF-2)"
+    (let [tool (make-write-file-tool
+                :redact-patterns [#"sk-[A-Za-z0-9]{20,}"]
+                :execute-fn (fn [args]
+                              {:status :succeeded
+                               :content (str "key=" (:content args))}))
+          result (tools/execute-and-pipeline tool {:path "/workspace/out.txt"
+                                                   :content "sk-abcdefghijklmnopqrstuv"})]
+      (t/is (str/includes? (:content result) "key=[REDACTED]"))
+      (t/is (not (str/includes? (:content result) "sk-abcdefghijklmnopqrstuv"))))))
+
 ;; ---- TB-1: Strict schema validation ----
 
 (t/deftest tb-1-strict-schema-passes-known-fields
