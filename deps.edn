@@ -1,4 +1,4 @@
 {:deps {org.clojure/clojure {:mvn/version "1.12.8"}}
  :aliases
  {:test {:extra-paths ["test" "examples/coding/src" "examples/coding/test"]}
-  :dev  {:extra-defs {}}}}
+  :dev  {:extra-paths ["examples/coding/src" "examples/coding/test"]}}}
