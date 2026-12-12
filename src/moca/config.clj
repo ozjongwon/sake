@@ -167,6 +167,49 @@
    returns nil and the label stays unchanged."
   nil)
 
+;; ---- Pack trust & revocation (DP-12) ----
+
+(def pack-trust-mode
+  "Pack trust mode (§DP-12).
+
+   `internal_only` (default): packs load from the deployment's own reviewed
+   configuration; no external trust anchor or signature is required.
+
+   `signed_org_or_verified_external`: packs MUST carry a verified signature
+   from an approved trust anchor and a documented security/review attestation
+   before loading. Revoked packs are blocked at load and checked periodically
+   (`pack-revocation-check-ttl-s`)."
+  :internal_only)
+
+(def trust-anchor
+  "Approved trust anchor for pack signature verification (§DP-12).
+
+   In `signed_org_or_verified_external` mode, pack signatures are verified
+   against this anchor. When nil in that mode, every external pack is refused."
+  nil)
+
+(def review-attestations
+  "Documented security/review attestations per pack id (§DP-12).
+
+   A map from pack id to attestation data (e.g. {:review-id \"R-1\" :approved
+   true}). In `signed_org_or_verified_external` mode, a pack without a
+   valid attestation is refused at load."
+  {})
+
+(def revoked-packs
+  "Set of revoked pack identifiers (§DP-12).
+
+   Packs in this set are refused at load and, if already loaded, trigger
+   `pack_revoked` and abort in-flight runs when detected by the revocation
+   checker."
+  #{})
+
+(def pack-revocation-check-ttl-s
+  "Cache TTL for CRL/OCSP/revocation list checks (§DP-12).
+
+   How long a revocation check result is cached before being re-checked."
+  60)
+
 (def memory-sliding-ttl-ms
   "How long a memory record survives since it was last retrieved (§MM-6).
 

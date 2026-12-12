@@ -306,6 +306,16 @@
     (throw (ex-info "Pack set is pinned for this run" {:type :pack-set-frozen})))
   (validate-manifest pack)
   (verify-digest pack)
+  ;; DP-12: pack trust anchor, review & revocation
+  (when (= :signed_org_or_verified_external cfg/pack-trust-mode)
+    (verify-manifest-signature pack cfg/trust-anchor)
+    (when-not (some? (get cfg/review-attestations (:id pack)))
+      (throw (ex-info (str "Pack " (:id pack) " has no review attestation")
+                      {:type :missing-review-attestation
+                       :pack-id (:id pack)}))))
+  (when (contains? cfg/revoked-packs (:id pack))
+    (throw (ex-info (str "Pack " (:id pack) " is revoked")
+                    {:type :pack-revoked :pack-id (:id pack)})))
   (when secret
     (verify-manifest-signature pack secret))
   (when-not (satisfies-kernel-api? (:kernel_api pack)
@@ -337,6 +347,28 @@
     (swap! (:packs registry) conj pack)
     (swap! (:loaded-tool-names registry) #(into % (set tool-names)))
     registry))
+
+;; ---- DP-12: Pack revocation check ----
+
+(defn check-revocation
+  "Check whether any loaded pack has been revoked (§DP-12).
+
+   Revoked packs emit `pack_revoked` (§EV-3) and abort in-flight runs.
+   Returns the registry, or throws ex-info `:type :pack-revoked`."
+  [registry & {:keys [auditor]}]
+  (doseq [pack @(:packs registry)]
+    (when (contains? cfg/revoked-packs (:id pack))
+      (when-let [auditor auditor]
+        (try
+          (audit/write-ahead! auditor
+                              (audit/record :event-type :moca.event/PACK_REVOKED
+                                            :max-sensitivity :moca.sensitivity/INTERNAL
+                                            :details {:pack-id (:id pack)
+                                                      :version (:version pack)}))
+          (catch Throwable _ nil)))
+      (throw (ex-info (str "Pack " (:id pack) " has been revoked")
+                      {:type :pack-revoked :pack-id (:id pack)}))))
+  registry)
 
 ;; ---- DP-2: Deterministic narrow-only policy merge ----
 

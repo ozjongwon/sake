@@ -1,5 +1,7 @@
 (ns moca.pack-registry-test
   (:require [clojure.test :as t]
+            [moca.audit :as audit]
+            [moca.config :as cfg]
             [moca.pack-registry :as pr]))
 
 ;; ---- DP-4: Namespacing and collision rejection ----
@@ -152,3 +154,81 @@
     (let [test-pack (pr/test-pack)]
       (t/is (not (nil? test-pack)))
       (t/is (not (empty? (:tools test-pack)))))))
+
+;; ---- DP-12: Pack trust anchor, review & revocation ----
+
+(t/deftest dp-12-internal-only-mode-loads-without-signature
+  (t/testing "DP-12: internal_only mode loads a pack without signature requirement"
+    (let [registry (pr/make-registry)
+          pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])]
+      (with-redefs [moca.config/pack-trust-mode :internal_only]
+        (t/is (= registry (pr/load! registry pack)))))))
+
+(t/deftest dp-12-signed-mode-refuses-pack-without-signature
+  (t/testing "DP-12: signed mode refuses a pack with no signature"
+    (let [registry (pr/make-registry)
+          pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])]
+      (with-redefs [moca.config/pack-trust-mode :signed_org_or_verified_external
+                    moca.config/trust-anchor "org-root-2025"]
+        (t/is (thrown? clojure.lang.ExceptionInfo
+                       (pr/load! registry pack)))))))
+
+(t/deftest dp-12-signed-mode-refuses-invalid-signature
+  (t/testing "DP-12: signed mode refuses a pack whose signature does not verify"
+    (let [registry (pr/make-registry)
+          pack (pr/sign-manifest (pr/make-pack :id "acme" :version "1.0.0"
+                                               :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+                                 "wrong-secret")]
+        (with-redefs [moca.config/pack-trust-mode :signed_org_or_verified_external
+                      moca.config/trust-anchor "org-root-2025"]
+          (t/is (thrown? clojure.lang.ExceptionInfo
+                         (pr/load! registry pack)))))))
+
+(t/deftest dp-12-signed-mode-requires-review-attestation
+  (t/testing "DP-12: signed mode refuses a pack without review attestation"
+    (let [registry (pr/make-registry)
+          pack (pr/sign-manifest (pr/make-pack :id "acme" :version "1.0.0"
+                                               :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+                                 "org-root-2025")]
+        (with-redefs [moca.config/pack-trust-mode :signed_org_or_verified_external
+                      moca.config/trust-anchor "org-root-2025"
+                      moca.config/review-attestations {}]
+          (t/is (thrown? clojure.lang.ExceptionInfo
+                         (pr/load! registry pack)))))))
+
+(t/deftest dp-12-signed-mode-loads-with-signature-and-attestation
+  (t/testing "DP-12: signed mode loads a pack with valid signature and attestation"
+    (let [registry (pr/make-registry)
+          pack (pr/sign-manifest (pr/make-pack :id "acme" :version "1.0.0"
+                                               :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+                                 "org-root-2025")]
+        (with-redefs [moca.config/pack-trust-mode :signed_org_or_verified_external
+                      moca.config/trust-anchor "org-root-2025"
+                      moca.config/review-attestations {"acme" {:review-id "R-1" :approved true}}]
+          (t/is (= registry (pr/load! registry pack)))))))
+
+(t/deftest dp-12-revoked-pack-refused-at-load
+  (t/testing "DP-12: a revoked pack is refused at load"
+    (let [registry (pr/make-registry)
+          pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])]
+        (with-redefs [moca.config/pack-trust-mode :internal_only
+                      moca.config/revoked-packs #{"acme"}]
+          (t/is (thrown? clojure.lang.ExceptionInfo
+                         (pr/load! registry pack)))))))
+
+(t/deftest dp-12-revoked-pack-emits-pack-revoked
+  (t/testing "DP-12: revoking an active pack emits pack_revoked and aborts"
+    (let [registry (pr/make-registry)
+          pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :tools [{:name "read-file" :risk :moca.tool/READ_ONLY}])
+          audit-log (audit/memory-store)
+          auditor (audit/make-auditor :store audit-log)]
+      (pr/load! registry pack {:auditor auditor})
+      (with-redefs [moca.config/revoked-packs #{"acme"}]
+        (t/is (thrown? clojure.lang.ExceptionInfo
+                       (pr/check-revocation registry {:auditor auditor})))
+        (t/is (= 1 (count (filter #(= :moca.event/PACK_REVOKED (:event_type %))
+                                  (audit/entries audit-log)))))))))
