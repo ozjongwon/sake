@@ -260,3 +260,21 @@
       (t/is (not (str/includes? serialized
                                 (apply str (repeat (inc cfg/max-external-content-chars) "x"))))
             "content is truncated to the cap, asserted tightly"))))
+
+;; ---- #80: re-validation notices in serialized output ----
+
+(t/deftest cx-4-revalidation-notices-are-untrusted-tail-entries
+  (t/testing "Re-validation notices render as UNTRUSTED tail entries, not memory items"
+    (let [ctx (cm/build-context {:run-id "run-1"
+                                 :items []
+                                 :fixed-tooling []
+                                 :tail-state {:revalidation-notices [{:id "rec-old" :content "stale fact"}]}})
+          serialized (cm/serialize-request ctx)]
+      (t/is (str/includes? serialized
+                           "<tail-entry key=\"revalidation-notice\" trust=\"UNTRUSTED\">\nMEMORY_REVALIDATION_REQUIRED: rec-old\n</tail-entry>")
+            "re-validation notice is a UNTRUSTED tail entry with the record id")
+      (t/is (not (str/includes? serialized "stale fact"))
+            "notice carries the record id only, never the content")
+      (t/is (not (str/includes? serialized "<context-entry"))
+            "no context entries are added for re-validation notices"))))
+

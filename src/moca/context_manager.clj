@@ -32,7 +32,8 @@
 (declare serialize-prefix serialize-tail attribute-value
          serialize-fixed-tooling serialize-context-items serialize-context-item
          serialize-tail-state serialize-tail-entry
-         tail-entry-trust tail-entry-value cap-external escape-content)
+         tail-entry-trust tail-entry-value cap-external escape-content
+         serialize-revalidation-notices)
 
 ;; ---- Serialize request ----
 
@@ -109,9 +110,33 @@
          (serialize-tail-state tail-state))))
 
 (defn- serialize-tail-state
-  "Serialize tail state, one block per entry."
+  "Serialize tail state, one block per entry. Re-validation notices are
+   rendered as UNTRUSTED tail entries (§MM-2): they tell the model that a
+   specific memory record needs re-validation and must not be treated as
+   fresh fact."
   [tail-state]
-  (str/join "\n" (map (fn [[k v]] (serialize-tail-entry k v)) tail-state)))
+  (str/join "\n" (map (fn [[k v]]
+                        (if (= :revalidation-notices k)
+                          (serialize-revalidation-notices v)
+                          (serialize-tail-entry k v)))
+                      tail-state)))
+
+(defn- serialize-revalidation-notices
+  "Serialize re-validation notices as UNTRUSTED tail entries (§MM-2).
+
+   Each notice carries the record id only — never content — so the model can
+   reference it in a re-validation request without the notice leaking anything
+   above the caller's clearance (MM-1)."
+  [records]
+  (str/join "\n" (map (fn [record]
+                        (let [content (str "MEMORY_REVALIDATION_REQUIRED: "
+                                           (:id record))]
+                          (str "<tail-entry"
+                               " key=\"revalidation-notice\""
+                               " trust=\"UNTRUSTED\">\n"
+                               (escape-content content) "\n"
+                               "</tail-entry>")))
+                      records)))
 
 (defn- serialize-tail-entry
   "Serialize one tail entry as a block whose opening tag carries the trust label

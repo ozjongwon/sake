@@ -5,3 +5,7 @@ target/
 .classpath
 .project
 .nrepl-port
+
+# Session tracking — not under git control per project convention
+HANDOFF.md
+HUMAN-REVIEW.md

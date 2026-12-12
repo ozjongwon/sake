@@ -71,6 +71,15 @@
   "Target utilization ratio after compaction (§CX-5)."
   0.35)
 
+(def window-chars
+  "The model window in characters (§CX-5).
+
+   The deployment supplies this: it is the size of the context window the
+   harness measures utilization against. Without it, compaction cannot measure
+   whether a summary fits, and both §CX-9 and the target ratio are left
+   unenforced."
+  12000)
+
 ;; ---- Checkpoints (CK-1, CK-7, CK-8) ----
 
 (def checkpoint-ttl-ms
@@ -135,4 +144,17 @@
    store with no seam has no score to compare, so it applies no floor rather
    than inventing a judgement."
   0.70)
+
+(def memory-similarity-threshold
+  "Similarity threshold for computed dedup identity (§MM-5, #79).
+
+   When a write carries no `:dedup-key`, the store scores the incoming record
+   against the live records in its own tenant/owner/resource scope. A score at
+   or above this threshold means the two records state the same fact and the
+   write merges into the existing record instead of creating a new one.
+
+   The threshold is a similarity bound, not a relevance floor: two records can
+   be similar enough to be the same fact yet still score below the relevance
+   floor for a particular lookup."
+  0.85)
 

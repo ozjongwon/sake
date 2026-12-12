@@ -22,7 +22,9 @@
    Two accounts of the same fact collapse into one (MM-5) without crossing a
    tenant, an owner or a policy, and only in the direction that makes a record
    less trusted and more sensitive."
-  (:require [moca.audit :as audit]
+  (:require [clojure.string :as str]
+            [clojure.set :as set]
+            [moca.audit :as audit]
             [moca.config :as cfg]
             [moca.guardrails :as guardrails]
             [moca.types :as types]))
@@ -127,21 +129,54 @@
        (within-clearance? record scope)
        (resource-visible? record scope)))
 
+;; ---- Default relevance scorer (#79) ----
+
+(defn- token-set
+  "Tokens of a string, lowercased and split on whitespace. Empty for nil."
+  [s]
+  (when (string? s)
+    (set (seq (str/split (str/lower-case s) #"\s+")))))
+
+(defn- jaccard
+  "Jaccard similarity of two token sets: intersection over union."
+  [a b]
+  (let [union (set (concat a b))]
+    (if (empty? union)
+      1.0
+      (/ (count (set/intersection a b)) (count union)))))
+
+(defn- default-relevance-scorer
+  "Default relevance scorer: token-overlap Jaccard between the record content
+   and the other argument (either criteria map or another record). Local,
+   deterministic, no network calls (§MM-6, #79).
+
+   Empty criteria matches everything (score 1.0). Empty record content matches
+   nothing (score 0.0)."
+  [record other]
+  (let [record-tokens (token-set (:content record))
+        other-tokens (if (map? other)
+                       (token-set (:content other))
+                       (token-set (str other)))]
+    (cond
+      (empty? other-tokens) 1.0
+      (empty? record-tokens) 0.0
+      :else (jaccard record-tokens other-tokens))))
+
 (defn- relevant?
   "Whether `record` is worth surfacing for this lookup (§MM-6).
 
-   With no scorer configured there is no score to compare, so no floor applies:
-   the store will not invent a relevance judgement. A scorer that returns
-   something other than a number is treated as a bug and fails closed.
+   Scoring happens at query time and must be local — the store never makes a
+   network call per row. The default scorer is a token-overlap Jaccard between
+   the record content and the lookup criteria; a deployment plugs a model into
+   the `:relevance` seam instead.
 
-   Eviction is per lookup, not permanent: relevance is relative to a focus the
-   store does not choose, so a record that is irrelevant to one question is not
-   a record to delete."
+   A scorer that cannot answer fails closed: the floor is not silently skipped."
   [scorer record criteria]
-  (or (nil? scorer)
-      (let [score (scorer record criteria)]
-        (and (number? score)
-             (>= score cfg/memory-min-relevance)))))
+  (let [score (try
+                (scorer record criteria)
+                (catch Throwable _ nil))]
+    (and (number? score)
+         (>= score cfg/memory-min-relevance))))
 
 (defn- authorized?
   "Whether `scope` may see `record`. Applied inside the query (MM-1, ID-3).
@@ -433,13 +468,30 @@
    Only a live record is a target: merging into a deleted or expired one would
    resurrect it. The identity includes tenant and owner, so a candidate can only
    match inside the writing principal's own memory — the boundary MM-1 enforces
-   on reads is already closed here."
-  [records record now]
-  (when (:dedup-key record)
+   on reads is already closed here.
+
+   When the caller supplies a `:dedup-key`, exact identity matching is used and
+   the key wins. When no key is present, similarity scoring (§MM-5, #79) is run
+   against live records in the same tenant/owner/resource scope: a score at or
+   above `cfg/memory-similarity-threshold` means the same fact. The scorer
+   failure is fail-closed — no merge is attempted on a missing score."
+  [records record now scorer]
+  (if (:dedup-key record)
     (let [identity (select-keys record dedup-identity)]
       (first (filter #(and (= identity (select-keys % dedup-identity))
                            (live? % now))
-                     records)))))
+                     records)))
+    (when-let [candidates (filter #(and (= (:tenant %) (:tenant record))
+                                        (= (:owner %) (:owner record))
+                                        (= (:resource %) (:resource record))
+                                        (live? % now))
+                                  records)]
+      (some (fn [candidate]
+              (try
+                (when (>= (scorer candidate record) cfg/memory-similarity-threshold)
+                  candidate)
+                (catch Throwable _ nil)))
+            candidates))))
 
 ;; ---- Admission and the in-memory store ----
 
@@ -513,7 +565,8 @@
    `:clock` is a fn returning epoch millis, fixed at construction rather than
    passed per call: a caller that can name the time can extend an expiry or
    hide one. Tests fix it; a deployment passes its own."
-  [& {:keys [clock emit relevance]}]
+  [& {:keys [clock emit relevance]
+       :or {relevance default-relevance-scorer}}]
   (let [records (atom [])
         now (or clock #(System/currentTimeMillis))
         announce (or emit (fn [_]))]
@@ -529,7 +582,7 @@
                                 :created-at (now)
                                 :updated-at (now)
                                 :deleted? (boolean (:deleted? record)))
-                target (merge-target @records incoming (now))
+                target (merge-target @records incoming (now) relevance)
                 merged (when target (merge-records target incoming))
                 ;; A refused merge is not a refused write: the candidate is
                 ;; stored on its own, which is what the boundary keeps apart.

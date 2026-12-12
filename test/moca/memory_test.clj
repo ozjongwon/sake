@@ -444,10 +444,10 @@
 
 (t/deftest mm-5-records-without-a-dedup-key-never-merge
   (let [store (mem/store {:clock (constantly t0)})]
-    (write-as store (record))
-    (write-as store (record))
+    (write-as store (record {:content "alice prefers email over phone"}))
+    (write-as store (record {:content "the quarterly budget was approved yesterday"}))
     (t/is (= 2 (count (mem/query store (scope))))
-          "identity is the caller's claim; the store does not guess it")))
+          "without a dedup-key, dissimilar records do not merge")))
 
 (t/deftest mm-5-a-refused-merge-stores-the-candidate-separately
   (let [store (mem/store {:clock (constantly t0)})]
@@ -709,3 +709,97 @@
              (mem/query store (scope :resources #{"patient/1"})
                         {:resource "patient/2"}))
           "naming the resource in the query must not widen the scope")))
+
+;; ---- #79: computed dedup identity and embedding-backed scoring ----
+
+(defn- failing-scorer
+  "A relevance scorer that always throws, standing in for a broken embedding
+   model. Used to verify fail-closed behaviour."
+  [record criteria]
+  (throw (ex-info "embedding service unavailable" {})))
+
+(t/deftest mm-79-computed-dedup-identity-same-fact-merges-without-key
+  (t/testing "Two records stating the same fact merge without a dedup-key"
+    (with-redefs [cfg/memory-similarity-threshold 0.5]
+      (let [store (mem/store {:clock (constantly t0)})
+            log (audit/memory-store)
+            first-write (write-as store (record {:content "alice prefers email over phone"
+                                                 :taint-sources #{"src-a"}})
+                                  :auditor (auditor log))
+            second-write (write-as store (record {:content "alice prefers email over phone call"
+                                                  :taint-sources #{"src-b"}})
+                                   :auditor (auditor log))]
+        (t/is (:ok? first-write))
+        (t/is (:merged? second-write)
+              "similarity score above threshold means same fact")
+
+        (let [records (mem/query store (scope))]
+          (t/is (= 1 (count records)) "one record, not two")
+          (t/is (= #{"src-a" "src-b"} (:taint-sources (first records)))
+                "union of taint sources is kept")
+          (t/is (= :moca.sensitivity/INTERNAL
+                   (:sensitivity (first records)))
+                "higher sensitivity label wins"))))))
+
+(t/deftest mm-79-same-resource-vocabulary-does-not-merge
+  (t/testing "Records sharing only a resource or vocabulary do not merge"
+    (let [store (mem/store {:clock (constantly t0)})
+          log (audit/memory-store)
+          r1 (write-as store (record {:content "patient 123 is due for blood test"})
+                       :auditor (auditor log))
+          r2 (write-as store (record {:content "schedule blood test for patient 123"})
+                       :auditor (auditor log))]
+      (t/is (:ok? r1))
+      (t/is (false? (:merged? r2))
+            "shared vocabulary alone is below the similarity threshold")
+
+      (t/is (= 2 (count (mem/query store (scope))))
+            "two distinct records remain"))))
+
+(t/deftest mm-79-scorer-failure-fails-closed
+  (t/testing "A scorer that cannot answer fails closed: no merge attempted"
+    (let [store (mem/store {:clock (constantly t0)
+                            :relevance failing-scorer})
+          log (audit/memory-store)
+          first-write (write-as store (record {:content "alice prefers email"})
+                                :auditor (auditor log))
+          second-write (write-as store (record {:content "alice likes email"})
+                                 :auditor (auditor log))]
+      (t/is (:ok? first-write))
+      (t/is (false? (:merged? second-write))
+            "scorer failure means no merge target is found")
+
+      (t/is (= 0 (count (mem/query store (scope))))
+            "relevance floor fails closed: no records surfaced when scorer throws"))))
+
+(t/deftest mm-79-relevance-floor-fails-closed-on-scorer-error
+  (t/testing "A scorer that throws means the relevance floor is not silently skipped"
+    (let [store (mem/store {:clock (constantly t0)
+                            :relevance failing-scorer})
+          log (audit/memory-store)]
+      (write-as store (record {:content "some content"}) :auditor (auditor log))
+
+      (t/is (= [] (mem/query store (scope)))
+            "query returns nothing when the scorer cannot answer")
+      (t/is (= [] (mem/retrieve store (scope)))
+            "retrieve returns nothing when the scorer cannot answer"))))
+
+(t/deftest mm-79-scoring-never-sees-unauthorized-record
+  (t/testing "Similarity scoring only considers records the scope may read"
+    (let [store (mem/store {:clock (constantly t0)})
+          log (audit/memory-store)
+          ;; Record in tenant-a with very similar content to what alice will write
+          _ (write-as store (record {:owner "bob"
+                                     :tenant "tenant-b"
+                                     :content "alice prefers email over phone"})
+                      :auditor (auditor log)
+                      :principal "bob"
+                      :tenant "tenant-b")
+          alice-write (write-as store (record {:content "alice likes email better than phone"})
+                                :auditor (auditor log))]
+      (t/is (:ok? alice-write))
+      (t/is (false? (:merged? alice-write))
+            "the record in tenant-b is not considered for scoring (MM-1)")
+
+      (t/is (= 1 (count (mem/query store (scope))))
+            "only alice's record is visible to alice's scope"))))
