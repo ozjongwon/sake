@@ -2,7 +2,8 @@
   "Tool schema, validation, canonicalization, and output pipeline (§TL-1–TL-8,
    §TB-1–TB-3, §OF-1–OF-5 of docs/ARCHITECTURE.md)."
   (:require [clojure.string :as str]
-            [moca.config :as cfg]))
+            [moca.config :as cfg]
+            [moca.sensitivity :as sensitivity]))
 
 (defn ValidationError [message]
   (ex-info message {:type :validation-error}))
@@ -230,6 +231,9 @@
                       (catch Throwable e
                         (throw (ex-info "Redaction failed - output withheld" {:type :redaction-failure}))))
         scanned     (assoc redacted :injection? (:injection? (scan-for-injection (:content redacted))))
-        labeled     (assoc scanned :sensitivity :moca.sensitivity/INTERNAL)
+        labeled     (assoc scanned :sensitivity
+                          (or (sensitivity/classify (:content scanned))
+                              (:sensitivity scanned)
+                              :moca.sensitivity/INTERNAL))
         capped      (cap-and-offload labeled)]
     capped))

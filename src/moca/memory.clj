@@ -27,6 +27,7 @@
             [moca.audit :as audit]
             [moca.config :as cfg]
             [moca.guardrails :as guardrails]
+            [moca.sensitivity :as sensitivity]
             [moca.types :as types]))
 
 ;; ---- Queries and scopes ----
@@ -312,9 +313,12 @@
   (apply max (map types/sensitivity-rank types/sensitivity-levels)))
 
 (defn- effective-sensitivity
-  "The label `record` will carry: its own, or the MM-4 default."
+  "The label `record` will carry: its own, or the classifier's label for its
+   content (§CF-1), or the MM-4 default."
   [record]
-  (or (:sensitivity record) cfg/default-sensitivity))
+  (or (:sensitivity record)
+      (sensitivity/classify (:content record))
+      cfg/default-sensitivity))
 
 (defn- orderable-rank
   "The rank of `label`, or the top rank when the label cannot be ordered.

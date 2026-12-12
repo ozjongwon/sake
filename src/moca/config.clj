@@ -132,6 +132,18 @@
    never dies."
   :moca.sensitivity/INTERNAL)
 
+;; ---- Sensitivity classification (CF-1) ----
+
+(def classifier
+  "Approved sensitivity classifier (§CF-1).
+
+   A fn from content to a sensitivity label, assigned at ingestion by trusted
+   harness code or authorized data-source metadata. When nil, no classifier is
+   configured and ingestion falls back to `default-sensitivity`. A classifier
+   that throws fails closed: `sensitivity/classify` returns nil and the
+   default applies."
+  nil)
+
 (def memory-sliding-ttl-ms
   "How long a memory record survives since it was last retrieved (§MM-6).
 

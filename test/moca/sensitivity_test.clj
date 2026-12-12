@@ -1,0 +1,174 @@
+(ns moca.sensitivity-test
+  "CF-1 [P3]: every context item, memory record, and tool output carries a
+   sensitivity label assigned by trusted harness code, classifiers, or
+   authorized data-source metadata at ingestion; unlabelled data defaults to
+   cfg/default-sensitivity (§CF-1 of docs/ARCHITECTURE.md, Stage 6 item 1)."
+  (:require [clojure.test :as t]
+            [moca.audit :as audit]
+            [moca.config :as cfg]
+            [moca.context-manager :as cm]
+            [moca.memory :as mem]
+            [moca.sensitivity :as sensitivity]
+            [moca.tools :as tools]
+            [moca.types :as types]))
+
+;; ---- Fixtures ----
+
+(def ^:private t0 1700000000000)
+(def ^:private a-year-ms (* 365 24 3600 1000))
+
+(defn- record
+  "A complete memory record (MM-4), unless overridden."
+  [& {:as overrides}]
+  (merge {:content "alice prefers email over phone"
+          :owner "alice"
+          :tenant "tenant-a"
+          :resource "patient/1"
+          :provenance (types/provenance :source-type :user-stated
+                                        :source-id "msg-1"
+                                        :principal "alice"
+                                        :tenant "tenant-a")
+          :sensitivity :moca.sensitivity/INTERNAL
+          :review-at (+ t0 a-year-ms)}
+         overrides))
+
+(defn- auditor
+  "An auditor over an in-memory audit store, on the fixture clock."
+  ([] (auditor (audit/memory-store)))
+  ([audit-store]
+   (audit/make-auditor :store audit-store :clock (constantly t0))))
+
+(defn- approval-for
+  "A remembered approval covering a write of `r`, as a caller's decision path
+   would hold it (§PM-5)."
+  [r & {:as overrides}]
+  (merge (mem/required-approval r) {:expires-at (+ t0 60000)} overrides))
+
+(defn- make-writing-tool
+  "A tool whose execute-fn returns the given content, for testing the output
+   pipeline's labeling stage."
+  [content]
+  (tools/write-file-tool :write-file
+                         :schema {:type :object
+                                  :properties {:path {:type :string}
+                                               :content {:type :string}}
+                                  :required #{:path :content}
+                                  :additional-properties false}
+                         :risk :moca.tool/WRITE
+                         :operation :write
+                         :scopes #{[:write :*]}
+                         :timeout-ms 1000
+                         :idempotency-support :full
+                         :execute-fn (fn [_] {:status :succeeded
+                                              :content content})))
+
+;; ---- CF-1: classify seam ----
+
+(t/deftest cf-1-classify-returns-nil-when-no-classifier
+  (t/testing "with no classifier configured, classify returns nil"
+    (t/is (nil? (sensitivity/classify "any content")))))
+
+(t/deftest cf-1-classify-delegates-to-configured-classifier
+  (t/testing "classify delegates to cfg/classifier when present"
+    (with-redefs [cfg/classifier (fn [c] :moca.sensitivity/CONFIDENTIAL)]
+      (t/is (= :moca.sensitivity/CONFIDENTIAL
+               (sensitivity/classify "some content"))))))
+
+(t/deftest cf-1-classify-fails-closed-when-classifier-throws
+  (t/testing "a throwing classifier yields nil rather than poisoning ingestion"
+    (with-redefs [cfg/classifier (fn [c] (throw (ex-info "boom" {})))]
+      (t/is (nil? (sensitivity/classify "some content"))))))
+
+;; ---- Context item ingestion (CX-1) ----
+
+(t/deftest cf-1-context-item-uses-classifier-when-unlabelled
+  (t/testing "an item without explicit sensitivity gets the classifier's label"
+    (with-redefs [cfg/classifier (fn [c] :moca.sensitivity/RESTRICTED_PHI_PII)]
+      (let [item (cm/make-context-item
+                  {:content "PHI note"
+                   :role :user
+                   :trust :moca.trust/UNTRUSTED
+                   :provenance {:source-type :ingest}})]
+        (t/is (= :moca.sensitivity/RESTRICTED_PHI_PII (:sensitivity item)))))))
+
+(t/deftest cf-1-context-item-explicit-sensitivity-wins-over-classifier
+  (t/testing "an explicitly passed sensitivity is not overridden by the classifier"
+    (with-redefs [cfg/classifier (fn [c] :moca.sensitivity/PUBLIC)]
+      (let [item (cm/make-context-item
+                  {:content "anything"
+                   :role :user
+                   :trust :moca.trust/UNTRUSTED
+                   :provenance {}
+                   :sensitivity :moca.sensitivity/CONFIDENTIAL})]
+        (t/is (= :moca.sensitivity/CONFIDENTIAL (:sensitivity item)))))))
+
+(t/deftest cf-1-context-item-defaults-to-internal-when-no-classifier
+  (t/testing "with no classifier, unlabelled items default to INTERNAL"
+    (let [item (cm/make-context-item
+                {:content "plain"
+                 :role :user
+                 :trust :moca.trust/UNTRUSTED
+                 :provenance {}})]
+      (t/is (= :moca.sensitivity/INTERNAL (:sensitivity item))))))
+
+;; ---- Memory record ingestion (MM-4) ----
+
+(t/deftest cf-1-memory-write-uses-classifier-when-unlabelled
+  (t/testing "a memory write without sensitivity gets the classifier's label"
+    (with-redefs [cfg/classifier (fn [c] :moca.sensitivity/CONFIDENTIAL)]
+      (let [store (mem/store {:clock (constantly t0)})
+            audit-log (auditor)
+            r (dissoc (record) :sensitivity)
+            result (mem/write! store r {:principal "alice"
+                                        :tenant "tenant-a"
+                                        :auditor audit-log
+                                        :approval (approval-for r)})]
+        (t/is (:ok? result))
+        (t/is (= :moca.sensitivity/CONFIDENTIAL
+                 (:sensitivity (:record result))))))))
+
+(t/deftest cf-1-memory-write-explicit-sensitivity-wins-over-classifier
+  (t/testing "an explicitly labelled record is not re-labelled by the classifier"
+    (with-redefs [cfg/classifier (fn [c] :moca.sensitivity/PUBLIC)]
+      (let [store (mem/store {:clock (constantly t0)})
+            audit-log (auditor)
+            r (assoc (record) :sensitivity :moca.sensitivity/RESTRICTED_PHI_PII)
+            result (mem/write! store r {:principal "alice"
+                                        :tenant "tenant-a"
+                                        :auditor audit-log
+                                        :approval (approval-for r)})]
+        (t/is (:ok? result))
+        (t/is (= :moca.sensitivity/RESTRICTED_PHI_PII
+                 (:sensitivity (:record result))))))))
+
+(t/deftest cf-1-memory-write-defaults-to-default-sensitivity-when-no-classifier
+  (t/testing "with no classifier, an unlabelled write defaults to default-sensitivity"
+    (let [store (mem/store {:clock (constantly t0)})
+          audit-log (auditor)
+          r (dissoc (record) :sensitivity)
+          result (mem/write! store r {:principal "alice"
+                                      :tenant "tenant-a"
+                                      :auditor audit-log
+                                      :approval (approval-for r)})]
+      (t/is (:ok? result))
+      (t/is (= cfg/default-sensitivity
+               (:sensitivity (:record result)))))))
+
+;; ---- Tool output ingestion (TL-2, OF-1) ----
+
+(t/deftest cf-1-tool-output-uses-classifier-when-unlabelled
+  (t/testing "a tool output without explicit sensitivity gets the classifier's label"
+    (with-redefs [cfg/classifier (fn [c] :moca.sensitivity/CONFIDENTIAL)]
+      (let [tool (make-writing-tool "classified output")
+            result (tools/execute-and-pipeline tool {:path "/workspace/out.txt"
+                                                     :content "ignored"})]
+        (t/is (= :succeeded (:status result)))
+        (t/is (= :moca.sensitivity/CONFIDENTIAL (:sensitivity result)))))))
+
+(t/deftest cf-1-tool-output-defaults-to-internal-when-no-classifier
+  (t/testing "with no classifier, tool output defaults to INTERNAL"
+    (let [tool (make-writing-tool "plain output")
+          result (tools/execute-and-pipeline tool {:path "/workspace/out.txt"
+                                                   :content "ignored"})]
+      (t/is (= :succeeded (:status result)))
+      (t/is (= :moca.sensitivity/INTERNAL (:sensitivity result))))))

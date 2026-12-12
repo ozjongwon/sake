@@ -7,7 +7,8 @@
    UNTRUSTED."
 
   (:require [clojure.string :as str]
-            [moca.config :as cfg]))
+            [moca.config :as cfg]
+            [moca.sensitivity :as sensitivity]))
 
 ;; ---- Build context ----
 
@@ -235,7 +236,9 @@
         trust         (:trust ctx-args)
         taint-sources (into #{} (:taint-sources ctx-args #{}))
         provenance    (:provenance ctx-args)
-        sensitivity   (:sensitivity ctx-args :moca.sensitivity/INTERNAL)]
+        sensitivity   (or (:sensitivity ctx-args)
+                          (sensitivity/classify content)
+                          :moca.sensitivity/INTERNAL)]
     {:id id
      :role role
      :content content
