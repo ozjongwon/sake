@@ -132,6 +132,14 @@
     hard-policy?
     (decision :effect :moca.decision/DENY :reason-codes [:moca.guardrail/HARD_POLICY])
 
+    ;; ID-2: tenant isolation — the caller's tenant must match the resource's tenant.
+    ;; When both are stated and differ, the call targets another tenant's data.
+    (and (some? (:tenant call-args))
+         (some? (:resource-tenant call-args))
+         (not= (:tenant call-args) (:resource-tenant call-args)))
+    (decision :effect :moca.decision/DENY
+              :reason-codes [:moca.guardrail/TENANT_SCOPE])
+
     ;; ID-4: the operation and the resource are the scope, not the tool name.
     ;; Checked before mode: a resource outside the caller's authority is not
     ;; made reachable by running in a more permissive mode.

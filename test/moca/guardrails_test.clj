@@ -116,3 +116,35 @@
                                   :side-effecting? true
                                   :taint-state #{:untrusted})))
         "and it does not disturb the rules that were already deciding"))
+
+;; ---- ID-2: tenant isolation across tool access ----
+
+(t/deftest id-2-same-tenant-is-allowed
+  (t/testing "ID-2: a call whose caller and target share a tenant is allowed"
+    (let [decision (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                                 {:tool "chart-reader"
+                                  :target "patient/1"
+                                  :tenant "tenant-a"
+                                  :resource-tenant "tenant-a"}
+                                 [])]
+      (t/is (= :moca.decision/ALLOW (:effect decision))))))
+
+(t/deftest id-2-cross-tenant-call-is-denied
+  (t/testing "ID-2: a call whose target is in another tenant is denied"
+    (let [decision (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                                 {:tool "chart-reader"
+                                  :target "patient/1"
+                                  :tenant "tenant-a"
+                                  :resource-tenant "tenant-b"}
+                                 [])]
+      (t/is (= :moca.decision/DENY (:effect decision)))
+      (t/is (some #{:moca.guardrail/TENANT_SCOPE}
+                  (:reason-codes decision))
+            "the denial names the tenant scope"))))
+
+(t/deftest id-2-unstated-tenant-does-not-enforce
+  (t/testing "ID-2: when tenant info is absent, other rules decide"
+    (let [decision (gr/authorize :moca.tool/READ_ONLY :moca.mode/EDIT
+                                 {:tool "chart-reader" :target "patient/1"}
+                                 [])]
+      (t/is (= :moca.decision/ALLOW (:effect decision))))))

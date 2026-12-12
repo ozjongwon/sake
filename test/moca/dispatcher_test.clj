@@ -4,6 +4,7 @@
             [moca.audit :as audit]
             [moca.checkpoint :as checkpoint]
             [moca.dispatcher :as d]
+            [moca.guardrails :as gr]
             [moca.interceptor :as ic]
             [moca.operation :as operation]
             [moca.run :as run]
@@ -512,3 +513,56 @@
              (:execution-identity (first (operation/all-ops ops))))
           "a harness that does not know who executes says that, rather than
            borrowing the principal's identity for the process")))
+
+;; ---- ID-6: dispatcher rejects cross-tenant tool calls ----
+
+(defn- real-authorize-pipeline
+  "A pipeline that uses the real `gr/authorize` so tenant checks are exercised."
+  [& {:keys [order execute]
+      :or {execute (fn [c] {:call-id (:id c) :status :succeeded :content "ok"})}}]
+  (let [order (or order (atom []))]
+    {:ledger (d/new-ledger)
+     :validate identity
+     :guardrail (fn [_] {:action :moca.guardrail/ALLOW})
+     :authorize (fn [call ctx]
+                  (gr/authorize (:risk call) :moca.mode/EDIT call ctx))
+     :interceptors []
+     :view (supervised/readonly-view {})
+     :audit-fields {:run-id "run-1" :principal "alice" :tenant "t1"
+                    :policy-version "pv-1" :pack-set-digests ["pack-1"]}
+     :execute (fn [c] (swap! order conj [:execute (:id c)]) (execute c))
+     :order order}))
+
+(t/deftest id-6-cross-tenant-call-is-denied-by-dispatcher
+  (t/testing "ID-6: a cross-tenant call is denied before execution"
+    (let [order (atom [])
+          result (d/dispatch (assoc call
+                                    :tenant "tenant-a"
+                                    :resource-tenant "tenant-b")
+                             [] (rs)
+                             (real-authorize-pipeline :order order))]
+      (t/is (= :moca.dispatch/DENIED (:outcome result)))
+      (t/is (some #{:moca.guardrail/TENANT_SCOPE}
+                  (:reason-codes (:decision result)))
+            "the denial names the tenant scope")
+      (t/is (not-any? #(= :execute (first %)) @order)
+            "nothing executes for a cross-tenant call"))))
+
+(t/deftest id-6-same-tenant-call-executes-through-dispatcher
+  (t/testing "ID-6: a same-tenant call executes normally"
+    (let [order (atom [])
+          result (d/dispatch (assoc call
+                                    :tenant "tenant-a"
+                                    :resource-tenant "tenant-a")
+                             [] (rs)
+                             (real-authorize-pipeline :order order))]
+      (t/is (= :moca.dispatch/EXECUTED (:outcome result)))
+      (t/is (some #(= :execute (first %)) @order)
+            "a same-tenant call reaches execution"))))
+
+(t/deftest id-6-unstated-tenant-does-not-block
+  (t/testing "ID-6: when tenant info is absent, other rules decide"
+    (let [order (atom [])
+          result (d/dispatch call [] (rs)
+                             (real-authorize-pipeline :order order))]
+      (t/is (= :moca.dispatch/EXECUTED (:outcome result))))))
