@@ -93,6 +93,50 @@
           pushed (pr/push-frame stack #{:fs:read :fs:write :net:egress})]
       (t/is (= #{:fs:read} (pr/active-tools pushed))))))
 
+;; ---- DP-11: Domain sub-agent profiles ----
+
+(t/deftest dp-11-pack-can-declare-sub-agent-profiles
+  (t/testing "DP-11: a pack can declare sub-agent profiles"
+    (let [pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :extensions #{:sub-agent-profiles}
+                             :sub-agent-profiles [{:id "explorer"
+                                                   :tool-allowlist #{:fs:read}
+                                                   :result-schema {:type :map}}])]
+      (t/is (= [{:id "explorer"
+                :tool-allowlist #{:fs:read}
+                :result-schema {:type :map}}]
+              (:sub-agent-profiles pack))))))
+
+(t/deftest dp-11-profile-tools-must-be-subset-of-pack-tools
+  (t/testing "DP-11: a profile's tool allowlist cannot include tools not in the pack"
+    (let [pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :extensions #{:sub-agent-profiles}
+                             :tools [{:name :read-file :risk :moca.tool/READ_ONLY}]
+                             :sub-agent-profiles [{:id "explorer"
+                                                   :tool-allowlist #{:read-file}
+                                                   :result-schema {:type :map}}])]
+      (t/is (true? (pr/profile-tools-valid? pack))))))
+
+(t/deftest dp-11-profile-validation-rejects-widened-tools
+  (t/testing "DP-11: validation rejects a profile whose tools exceed the pack's"
+    (let [pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :extensions #{:sub-agent-profiles}
+                             :tools [{:name :read-file :risk :moca.tool/READ_ONLY}]
+                             :sub-agent-profiles [{:id "explorer"
+                                                   :tool-allowlist #{:fs:write}
+                                                   :result-schema {:type :map}}])]
+      (t/is (false? (pr/profile-tools-valid? pack))))))
+
+(t/deftest dp-11-profile-cannot-widen-privileges
+  (t/testing "DP-11: a profile cannot grant tools its pack does not hold"
+    (let [pack (pr/make-pack :id "acme" :version "1.0.0"
+                             :extensions #{:sub-agent-profiles}
+                             :tools [{:name :read-file :risk :moca.tool/READ_ONLY}]
+                             :sub-agent-profiles [{:id "explorer"
+                                                   :tool-allowlist #{:read-file :fs:write}
+                                                   :result-schema {:type :map}}])]
+      (t/is (false? (pr/profile-tools-valid? pack))))))
+
 ;; ---- Null pack ----
 
 (t/deftest dp-null-pack-is-builtin

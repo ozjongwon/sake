@@ -33,7 +33,7 @@
    manifest built here verifies by construction; any later edit to its fields
    breaks `verify-digest`, which is the point."
   [& {:keys [id version kernel_api extensions capability-requests digest tools
-             signature policy]
+             signature policy sub-agent-profiles]
       :or {id nil
            version nil
            ;; A pack built by this kernel's builder declares compatibility with
@@ -42,13 +42,15 @@
            extensions #{}
            capability-requests #{}
            digest nil
-           tools []}}]
+           tools []
+           sub-agent-profiles []}}]
   (let [manifest {:id id
                   :version version
                   :kernel_api kernel_api
                   :extensions extensions
                   :capability-requests capability-requests
-                  :tools (vec tools)}
+                  :tools (vec tools)
+                  :sub-agent-profiles (vec sub-agent-profiles)}
         manifest (cond-> manifest
                    (some? policy) (assoc :policy policy)
                    (some? signature) (assoc :signature signature))]
@@ -435,3 +437,23 @@
              :extensions #{:tools}
              :tools [(make-tool-declaration :name "test-tool"
                                             :risk :moca.tool/READ_ONLY)]))
+
+;; ---- DP-11: Domain sub-agent profiles ----
+
+(defn- profile-tools
+  "The set of tool names a profile allows, or #{}: none."
+  [profile]
+  (set (or (:tool-allowlist profile) #{})))
+
+(defn- pack-tool-names
+  "The set of tool names a pack declares."
+  [pack]
+  (set (map :name (:tools pack []))))
+
+(defn profile-tools-valid?
+  "DP-11: true when every profile's tool allowlist is a subset of the pack's
+   declared tools. A profile cannot grant tools its pack does not hold."
+  [pack]
+  (let [pack-tools (pack-tool-names pack)
+        profiles (:sub-agent-profiles pack #{})]
+    (every? #(set/subset? (profile-tools %) pack-tools) profiles)))

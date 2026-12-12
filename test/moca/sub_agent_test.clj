@@ -93,3 +93,52 @@
       (t/is (not= :moca.execution/UNSTATED (:kind identity)))
       (t/is (= :sub-agent (:kind identity)))
       (t/is (= "sub-agent-1" (:source-id identity))))))
+
+;; ---- DP-11: Domain sub-agent profiles ----
+
+(t/deftest dp-11-profile-instantiation-narrows-through-sa-1
+  (t/testing "DP-11: profile instantiation narrows tools through SA-1"
+    (let [parent-tools #{:fs:read :fs:write}
+          profile-tools #{:fs:read}]
+      (t/is (true? (sa/profile-tools-narrowed? profile-tools parent-tools))))))
+
+(t/deftest dp-11-profile-instantiation-cannot-widen-tools
+  (t/testing "DP-11: profile instantiation refuses tools beyond parent's scope"
+    (let [parent-tools #{:fs:read}
+          profile-tools #{:fs:read :fs:write}]
+      (t/is (false? (sa/profile-tools-narrowed? profile-tools parent-tools))))))
+
+(t/deftest dp-11-profile-result-is-untrusted-with-inherited-sensitivity
+  (t/testing "DP-11: profile result is UNTRUSTED with inherited sensitivity"
+    (let [processed (sa/process-profile-result {:report_markdown "summary"}
+                                               {:input-sensitivities #{:moca.sensitivity/INTERNAL
+                                                                       :moca.sensitivity/CONFIDENTIAL}})
+          result (:result processed)]
+      (t/is (true? (:valid? processed)))
+      (t/is (= :moca.trust/UNTRUSTED (:trust result)))
+      (t/is (= :moca.sensitivity/CONFIDENTIAL (:sensitivity result))))))
+
+(t/deftest dp-11-profile-result-validated-against-schema
+  (t/testing "DP-11: profile result validated against declared schema"
+    (let [schema {:type :map :required #{:report_markdown}}
+          processed (sa/process-profile-result {:report_markdown "summary"}
+                                               {:schema schema
+                                                :input-sensitivities #{:moca.sensitivity/PUBLIC}})
+          result (:result processed)]
+      (t/is (true? (:valid? processed)))
+      (t/is (= "summary" (:report_markdown result)))
+      (t/is (= :moca.trust/UNTRUSTED (:trust result))))))
+
+(t/deftest dp-11-profile-result-with-missing-required-field-is-rejected
+  (t/testing "DP-11: profile result missing required schema field is rejected"
+    (let [schema {:type :map :required #{:report_markdown}}
+          processed (sa/process-profile-result {:artifact_refs ["ref1"]}
+                                               {:schema schema
+                                                :input-sensitivities #{:moca.sensitivity/PUBLIC}})]
+      (t/is (false? (:valid? processed)))
+      (t/is (= [:report_markdown] (get-in processed [:missing]))))))
+
+(t/deftest dp-11-profile-cannot-self-approve-ask
+  (t/testing "DP-11: profile cannot self-approve its Ask"
+    (let [result (sa/route-ask "profile-explorer" "profile-explorer")]
+      (t/is (false? (:allowed? result))))))

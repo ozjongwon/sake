@@ -94,3 +94,47 @@
    :parent-tenant (:tenant parent-identity)
    :credentials :none
    :sandbox :isolated})
+
+;; ---- DP-11: Domain sub-agent profiles ----
+
+(defn profile-tools-narrowed?
+  "DP-11: true when every tool in the profile's allowlist is in the parent's
+   active tool set. A profile cannot grant tools its parent does not hold."
+  [profile-tools parent-tools]
+  (set/subset? profile-tools parent-tools))
+
+(defn- schema-violation
+  "Why `result` does not satisfy `schema` (DP-11). Returns nil when valid."
+  [result schema]
+  (when schema
+    (when (and (= :map (:type schema))
+               (seq (:required schema)))
+      (when-let [missing (seq (remove #(contains? result %) (:required schema)))]
+        {:reason :missing-keys :missing (vec missing)}))))
+
+(defn process-profile-result
+  "DP-11: Process a domain sub-agent profile's structured result.
+
+   The result is validated against the profile's declared schema. A result
+   missing required fields is rejected (not silently accepted). The report
+   is UNTRUSTED unless verified by trusted code. Sensitivity is the max of
+   all input sensitivities (CF-2).
+   Returns {:valid? <bool>, :result <processed-result-or-nil>, :missing <keys>}."
+  [result {:keys [schema input-sensitivities provenance]
+           :or {input-sensitivities #{}
+                provenance {}}}
+   ]
+  (let [violation (schema-violation result schema)
+        sensitivity (when (seq input-sensitivities)
+                      (types/max-sensitivity input-sensitivities))
+        processed (when-not violation
+                    {:status (:status result)
+                     :report_markdown (:report_markdown result)
+                     :artifact_refs (:artifact_refs result)
+                     :usage (:usage result)
+                     :trust :moca.trust/UNTRUSTED
+                     :sensitivity sensitivity
+                     :provenance (merge {:source-type :sub-agent} provenance)})]
+    {:valid? (nil? violation)
+     :result processed
+     :missing (when violation (:missing violation))}))
