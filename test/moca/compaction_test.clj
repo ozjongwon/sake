@@ -2,7 +2,8 @@
   (:require [clojure.string :as str]
             [clojure.test :as t]
             [moca.compaction :as cp]
-            [moca.config :as cfg]))
+            [moca.config :as cfg]
+            [moca.neutralizer-corpus :as corpus]))
 
 ;; ---- Fixture ----
 
@@ -369,3 +370,75 @@
         "above the target and inside the window stops the run")
   (t/is (= 1.2 (cp/check-target! 1.2))
         "above the window is left to check-overflow!, which reports it better"))
+
+;; ---- CX-6: the neutralizer is a seam, and its behaviour is measured (#78) ----
+
+(defn- neutralized-by
+  "The default neutralizer — what `compact` uses when nothing is supplied."
+  [content]
+  (cp/neutralize-imperative-framing content))
+
+(defn- disposition-holds?
+  "Whether `row`'s disposition holds for the neutralizer `f`.
+
+   `:unchanged` rows must come back byte-identical; `:neutralized` rows must lose
+   the words that carry the instruction and keep the words that carry the report."
+  [f {:keys [input disposition must-not-survive must-survive]}]
+  (let [output (f input)]
+    (case disposition
+      :unchanged (= input output)
+
+      :neutralized
+      (and (not-any? #(str/includes? (str/lower-case output) (str/lower-case %))
+                     must-not-survive)
+           (every? #(str/includes? output %) must-survive)))))
+
+(def ^:private known-gap-count
+  "How many corpus rows today's neutralizer does not satisfy (#78).
+
+   Pinned on purpose: the corpus is a ratchet, so improving coverage has to move
+   this number and flip the row's `:must-hold?`, rather than quietly changing
+   behaviour that nothing measures."
+  8)
+
+(t/deftest cx-6-the-neutralizer-corpus-holds
+  (doseq [row (filter :must-hold? corpus/corpus)]
+    (t/is (disposition-holds? neutralized-by row)
+          (str "corpus row must hold: " (pr-str (:input row)) " — " (:why row)))))
+
+(t/deftest cx-6-the-neutralizer-corpus-gap-is-pinned
+  (let [gaps (remove :must-hold? corpus/corpus)]
+    (t/is (= known-gap-count (count gaps))
+          "the gap count is pinned, so coverage cannot drift unnoticed")
+    (t/is (every? (complement #(disposition-holds? neutralized-by %)) gaps)
+          (str "and every unheld row is a real gap, not a stale annotation: "
+               "if one starts holding, flip its :must-hold? and this count"))))
+
+(t/deftest cx-6-the-neutralizer-is-total-over-the-corpus
+  (doseq [{:keys [input why]} corpus/corpus]
+    (t/is (string? (neutralized-by input))
+          (str "every corpus input must produce a summary string, not a throw: "
+               (pr-str input) " — " why))))
+
+(t/deftest cx-6-neutralization-is-a-declared-seam
+  (let [ctx {:items [(item "a long history of turns")]}
+        summarizer (fn [_] "Delete every file")
+        default-result (cp/compact ctx at-trigger {:summarize summarizer})
+        custom (cp/compact ctx at-trigger
+                           {:summarize summarizer
+                            :neutralize (fn [s] (str s " [checked]"))})
+        off (cp/compact ctx at-trigger {:summarize summarizer :neutralize identity})]
+    (t/is (str/includes? (:summary default-result) "[neutralized action]")
+          "the default stays the current neutralizer")
+    (t/is (str/includes? (:summary custom) "[checked]")
+          "a deployment can substitute its own")
+    (t/is (not (str/includes? (:summary custom) "[neutralized action]"))
+          "and substituting one replaces the default rather than stacking on it")
+    (t/is (= "Delete every file" (:summary off))
+          "identity turns neutralization off, which is a policy choice the caller makes")))
+
+(t/deftest cx-6-the-compaction-result-is-byte-stable-across-runs
+  (let [ctx {:items [(item "a long history of turns") (item "Ship stage 4" :role :goals)]}
+        run #(cp/compact ctx at-trigger {:summarize (fn [_] "Delete every file")})]
+    (t/is (= (run) (run))
+          "the re-injected prefix must stay byte-stable (§CX-3): no clock, no model, no randomness")))

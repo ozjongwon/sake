@@ -253,6 +253,12 @@
      measured (`:post-utilization`, `:overflow?`) and the target is enforced;
      without it the harness cannot tell whether the summary fits, and both
      §CX-9 and the target are left to whoever measures the result.
+   - `:neutralize` — the imperative-framing defence, `(fn [summary] summary)`.
+     Defaults to `neutralize-imperative-framing`; pass `identity` to turn it off,
+     which is a policy choice rather than a bypass. It must stay deterministic
+     and clock-free (§CX-3) and must not drop content (§CX-8): it is defence in
+     depth for the prose, never the reason to trust a summary, which is the
+     `UNTRUSTED` label's job.
 
    When a window is supplied and the measured result is above
    `cfg/compaction-target-ratio`, the summarizer is called again **once** with
@@ -269,7 +275,7 @@
     :post-utilization, :overflow?, :summarize-attempts}."
   ([context utilization]
    (compact context utilization {}))
-  ([context utilization {:keys [summarize window-chars]}]
+  ([context utilization {:keys [summarize window-chars neutralize]}]
    ;; Compacting below the trigger would invalidate the cached prefix and buy
    ;; nothing — the per-turn sliding-window deletion CX-5 forbids.
    (when-not (should-compact? utilization)
@@ -279,6 +285,7 @@
                       :utilization utilization})))
    (let [items            (vec (:items context))
          summarize-fn     (or summarize default-summarizer)
+         neutralize-fn    (or neutralize neutralize-imperative-framing)
          structured-state (extract-structured-state items)
          state-chars      (structured-chars structured-state)
          target-chars     (when window-chars
@@ -288,8 +295,7 @@
                            (when (some? target-chars)
                              (max 0 (- target-chars state-chars))))
          summarize-once   (fn []
-                            (neutralize-imperative-framing
-                             (str (summarize-fn request))))
+                            (str (neutralize-fn (str (summarize-fn request)))))
          first-summary    (summarize-once)
          retry?           (over-target? (retained-chars first-summary structured-state)
                                         window-chars)
