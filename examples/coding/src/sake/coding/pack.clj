@@ -7,9 +7,50 @@
             [clojure.java.shell :as sh]
             [clojure.string :as str]))
 
-;; ---- Tool implementations (sandboxed, execute only inside bwrap) ----
+;; ---- deftool macro: combine implementation + declaration ----
 
-(defn- read-file [args]
+(defmacro deftool
+  "Define a tool implementation and its declaration in one form.
+   Derives :name from the tool symbol (hyphens → underscores) and
+   auto-wires :execute-fn to the generated implementation fn.
+
+   Usage:
+     (deftool read-file [args]
+       :risk :sake.tool/READ_ONLY
+       :operation :read
+       :schema {...}
+       (let [...] ...))"
+  [tool-sym args & rest]
+  (let [kw-args (loop [r rest
+                       acc []]
+                  (if (and (seq r) (keyword? (first r)))
+                    (recur (drop 2 r) (conj acc (first r) (second r)))
+                    acc))
+        body-form (nth rest (count kw-args))
+        decl-name (symbol (str tool-sym "-tool"))
+        tool-name (str/replace (clojure.core/name tool-sym) #"-" "_")]
+    `(do
+       (defn- ~'tool-sym ~args ~body-form)
+       (def ~decl-name
+         (pack-registry/make-tool-declaration
+          :name ~tool-name
+          ~@kw-args
+          :execute-fn ~'tool-sym)))))
+
+;; ---- Tool implementations + declarations ----
+
+(deftool read-file [args]
+  :risk :sake.tool/READ_ONLY
+  :operation :read
+  :scopes #{[:read :*]}
+  :schema {:type :map
+           :properties {:path {:type :string}}
+           :required #{:path}
+           :additional-properties false}
+  :validate-fn (fn [args _schema]
+                 (when-not (string? (:path args))
+                   (throw (ex-info ":path must be a string" {:field :path})))
+                 args)
   (let [path (:path args)
         f (io/file path)]
     (if (and (.exists f) (.isFile f))
@@ -20,7 +61,15 @@
       {:status :sake.tool/FAILED
        :content (str "file not found: " path)})))
 
-(defn- write-file [args]
+(deftool write-file [args]
+  :risk :sake.tool/WRITE
+  :operation :write
+  :scopes #{[:write :*]}
+  :schema {:type :map
+           :properties {:path {:type :string}
+                        :content {:type :string}}
+           :required #{:path :content}
+           :additional-properties false}
   (let [path (:path args)
         content (:content args)]
     (try
@@ -33,7 +82,15 @@
         {:status :sake.tool/FAILED
          :content (str "write failed: " (.getMessage t))}))))
 
-(defn- grep [args]
+(deftool grep [args]
+  :risk :sake.tool/READ_ONLY
+  :operation :read
+  :scopes #{[:read :*]}
+  :schema {:type :map
+           :properties {:pattern {:type :string}
+                        :path {:type :string}}
+           :required #{:pattern}
+           :additional-properties false}
   (let [pattern (:pattern args)
         path (or (:path args) ".")]
     (try
@@ -51,7 +108,14 @@
         {:status :sake.tool/FAILED
          :content (str "grep failed: " (.getMessage t))}))))
 
-(defn- list-dir [args]
+(deftool list-dir [args]
+  :risk :sake.tool/READ_ONLY
+  :operation :read
+  :scopes #{[:read :*]}
+  :schema {:type :map
+           :properties {:path {:type :string}}
+           :required #{:path}
+           :additional-properties false}
   (let [path (or (:path args) ".")]
     (try
       (let [dir (io/file path)]
@@ -66,7 +130,14 @@
         {:status :sake.tool/FAILED
          :content (str "list-dir failed: " (.getMessage t))}))))
 
-(defn- execute [args]
+(deftool execute [args]
+  :risk :sake.tool/READ_ONLY
+  :operation :execute
+  :scopes #{[:read :*]}
+  :schema {:type :map
+           :properties {:cmd {:type :string}}
+           :required #{:cmd}
+           :additional-properties false}
   (let [cmd (:cmd args)]
     (try
       (let [result (sh/sh "sh" "-c" cmd)]
@@ -80,74 +151,6 @@
       (catch Throwable t
         {:status :sake.tool/FAILED
          :content (str "execute failed: " (.getMessage t))}))))
-
-;; ---- Tool declarations (§TL-1) ----
-
-(def read-file-tool
-  (pack-registry/make-tool-declaration
-   :name "read_file"
-   :risk :sake.tool/READ_ONLY
-   :operation :read
-   :scopes #{[:read :*]}
-   :schema {:type :map
-            :properties {:path {:type :string}}
-            :required #{:path}
-            :additional-properties false}
-   :execute-fn read-file
-   :validate-fn (fn [args _schema]
-                  (when-not (string? (:path args))
-                    (throw (ex-info ":path must be a string" {:field :path})))
-                  args)))
-
-(def write-file-tool
-  (pack-registry/make-tool-declaration
-   :name "write_file"
-   :risk :sake.tool/WRITE
-   :operation :write
-   :scopes #{[:write :*]}
-   :schema {:type :map
-            :properties {:path {:type :string}
-                         :content {:type :string}}
-            :required #{:path :content}
-            :additional-properties false}
-   :execute-fn write-file))
-
-(def grep-tool
-  (pack-registry/make-tool-declaration
-   :name "grep"
-   :risk :sake.tool/READ_ONLY
-   :operation :read
-   :scopes #{[:read :*]}
-   :schema {:type :map
-            :properties {:pattern {:type :string}
-                         :path {:type :string}}
-            :required #{:pattern}
-            :additional-properties false}
-   :execute-fn grep))
-
-(def list-dir-tool
-  (pack-registry/make-tool-declaration
-   :name "list_dir"
-   :risk :sake.tool/READ_ONLY
-   :operation :read
-   :scopes #{[:read :*]}
-   :schema {:type :map
-            :properties {:path {:type :string}}
-            :required #{:path}
-            :additional-properties false}
-   :execute-fn list-dir))
-
-(def execute-tool
-  (pack-registry/make-tool-declaration
-   :name "execute"
-   :risk :sake.tool/READ_ONLY
-   :operation :execute
-   :scopes #{[:read :*]}
-   :schema {:type :map
-            :properties {:cmd {:type :string}}
-            :required #{:cmd}
-            :additional-properties false}
-   :execute-fn execute))
 
 ;; ---- Pack manifest (§DP-8) ----
 
