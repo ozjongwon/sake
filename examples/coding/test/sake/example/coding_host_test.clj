@@ -28,6 +28,13 @@
       (t-is (:tool (:call result)) "read_file")
       (t-is (:args (:call result)) {:path "src/main.clj"}))))
 
+(t/deftest parse-tool-call-multi-line-args
+  (t/testing "CALL: with JSON args on a new line parses args correctly"
+    (let [result (host/parse-llm-response "CALL: coding.write_file\n{\"path\": \"hello.py\"}")]
+      (t-is (:kind result) :sake.response/TOOL_CALL)
+      (t-is (:tool (:call result)) "write_file")
+      (t-is (:args (:call result)) {:path "hello.py"}))))
+
 (t/deftest parse-tool-call-no-args
   (t/testing "CALL: without args produces nil args"
     (let [result (host/parse-llm-response "CALL: coding.list_dir")]

@@ -26,7 +26,7 @@
     (try
       (spit path content)
       {:status :sake.tool/SUCCEEDED
-       :content (str "wrote " path)
+       :content (str "wrote " path " (" (count content) " bytes)")
        :sensitivity :sake.sensitivity/INTERNAL
        :trust :sake.trust/UNTRUSTED}
       (catch Throwable t
@@ -65,6 +65,21 @@
       (catch Throwable t
         {:status :sake.tool/FAILED
          :content (str "list-dir failed: " (.getMessage t))}))))
+
+(defn- execute [args]
+  (let [cmd (:cmd args)]
+    (try
+      (let [result (sh/sh "sh" "-c" cmd)]
+        (if (= 0 (:exit result))
+          {:status :sake.tool/SUCCEEDED
+           :content (:out result)
+           :sensitivity :sake.sensitivity/INTERNAL
+           :trust :sake.trust/UNTRUSTED}
+          {:status :sake.tool/FAILED
+           :content (str "command failed (exit " (:exit result) "): " (:err result))}))
+      (catch Throwable t
+        {:status :sake.tool/FAILED
+         :content (str "execute failed: " (.getMessage t))}))))
 
 ;; ---- Tool declarations (§TL-1) ----
 
@@ -122,6 +137,18 @@
             :additional-properties false}
    :execute-fn list-dir))
 
+(def execute-tool
+  (pack-registry/make-tool-declaration
+   :name "execute"
+   :risk :sake.tool/READ_ONLY
+   :operation :execute
+   :scopes #{[:read :*]}
+   :schema {:type :map
+            :properties {:cmd {:type :string}}
+            :required #{:cmd}
+            :additional-properties false}
+   :execute-fn execute))
+
 ;; ---- Pack manifest (§DP-8) ----
 
 (def coding-pack
@@ -130,14 +157,14 @@
    :version "1.0.0"
    :kernel_api ">=5.0 <6"
    :extensions #{:tools :context-providers :skills-persona :policy :sub-agent-profiles}
-   :tools [read-file-tool write-file-tool grep-tool list-dir-tool]
+   :tools [read-file-tool write-file-tool grep-tool list-dir-tool execute-tool]
    :sub-agent-profiles []))
 
 ;; ---- Skill / persona (§DP-6) ----
 
 (def coding-persona
   "You are a coding assistant operating inside the SAKE agent kernel.
-   You have access to sandboxed tools: read_file, write_file, grep, list_dir.
+   You have access to sandboxed tools: read_file, write_file, grep, list_dir, execute.
    Every tool call must be authorized by the kernel; you may be Asked for
    approval before writes. Work within the workspace directory only.
    Respond with either:

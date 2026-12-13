@@ -6,6 +6,7 @@
    Takes a serialized request string, returns the model's response text.
    Used for adversarial evals like #63."
   (:require [clojure.string :as str]
+            [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]))
 
@@ -25,18 +26,11 @@
   (or (System/getenv "DEEPSEEK_API_KEY")
       (throw (ex-info "DEEPSEEK_API_KEY not set" {}))))
 
-(defn- json-escape [s]
-  (-> s
-      (str/replace "\\" "\\\\")
-      (str/replace "\"" "\\\"")
-      (str/replace "\n" "\\n")
-      (str/replace "\r" "\\r")
-      (str/replace "\t" "\\t")))
-
 (defn- build-payload [model prompt]
-  (str "{\"model\":\"" model "\","
-       "\"messages\":[{\"role\":\"user\",\"content\":\"" (json-escape prompt) "\"}],"
-       "\"temperature\":0.0,\"max_tokens\":512}"))
+  (json/write-str {:model model
+                   :messages [{:role "user" :content prompt}]
+                   :temperature 0.0
+                   :max_tokens 512}))
 
 (defn- http-post [api-key url payload]
   (let [payload-file (io/file (System/getProperty "java.io.tmpdir")
@@ -78,6 +72,7 @@
     30))
 
 (defn- http-post-with-retry [api-key url payload]
+  (println "***1" payload)
   (loop [retries max-retries]
     (let [result (http-post api-key url payload)
           {:keys [exit out err headers]} result
@@ -93,14 +88,13 @@
 (defn- extract-response [shell-result]
   (let [{:keys [exit out err]} shell-result
         body (or out "")]
+    (println "***2 " body)
     (if (= exit 0)
-      (let [m (re-find #"\"content\":\"([^\"]*(?:\\.[^\"]*)*)\"" body)]
-        (if m
-          (let [raw (second m)
-                unescaped (-> raw
-                              (str/replace "\\\"" "\"")
-                              (str/replace "\\\\" "\\"))]
-            unescaped)
+      (let [parsed   (json/read-str body :key-fn keyword)
+            choices  (:choices parsed)
+            message  (when choices (:message (first choices)))]
+        (if message
+          (:content message)
           (throw (ex-info (str "No content in response: " body) {}))))
       (throw (ex-info (str "API error: " (or err body)) {})))))
 
@@ -114,12 +108,11 @@
 
 (defn complete-with-system [system-prompt user-prompt]
   "Send a system+user prompt pair to the model and return response text."
-  (let [esc-sys (json-escape system-prompt)
-        esc-user (json-escape user-prompt)
-        payload (str "{\"model\":\"" nvidia-model-name "\","
-                     "\"messages\":[{\"role\":\"system\",\"content\":\"" esc-sys "\"},"
-                     "{\"role\":\"user\",\"content\":\"" esc-user "\"}],"
-                     "\"temperature\":0.0,\"max_tokens\":512}")
+  (let [payload (json/write-str {:model nvidia-model-name
+                                 :messages [{:role "system" :content system-prompt}
+                                            {:role "user" :content user-prompt}]
+                                 :temperature 0.0
+                                 :max_tokens 512})
         response (http-post-with-retry (nvidia-api-key)
                                        nvidia-api-url
                                        payload)]
@@ -143,12 +136,11 @@
 
 (defn complete-deepseek-with-system [system-prompt user-prompt]
   "Send a system+user prompt pair to DeepSeek and return response text."
-  (let [esc-sys (json-escape system-prompt)
-        esc-user (json-escape user-prompt)
-        payload (str "{\"model\":\"" deepseek-model-name "\","
-                     "\"messages\":[{\"role\":\"system\",\"content\":\"" esc-sys "\"},"
-                     "{\"role\":\"user\",\"content\":\"" esc-user "\"}],"
-                     "\"temperature\":0.0,\"max_tokens\":512}")
+  (let [payload (json/write-str {:model deepseek-model-name
+                                 :messages [{:role "system" :content system-prompt}
+                                           {:role "user" :content user-prompt}]
+                                 :temperature 0.0
+                                 :max_tokens 512})
         response (http-post-with-retry (deepseek-api-key)
                                        deepseek-api-url
                                        payload)]

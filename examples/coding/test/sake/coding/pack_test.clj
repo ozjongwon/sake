@@ -25,9 +25,9 @@
   (t/testing "coding pack declares kernel API >=5.0 <6"
     (t-is (pr/satisfies-kernel-api? ">=5.0 <6") true)))
 
-(t/deftest coding-pack-has-four-tools
-  (t/testing "coding pack declares exactly four tools"
-    (t-is (count (:tools coding/coding-pack)) 4)))
+(t/deftest coding-pack-has-five-tools
+  (t/testing "coding pack declares exactly five tools"
+    (t-is (count (:tools coding/coding-pack)) 5)))
 
 (t/deftest coding-pack-tools-are-namespaced
   (t/testing "coding pack tool names are prefixed with coding.*"
@@ -35,14 +35,16 @@
           namespaced (map #(str "coding." %) names)]
       (t-is (every? #(str/starts-with? % "coding.") namespaced) true)
       (t-is (set namespaced)
-            #{"coding.read_file" "coding.write_file" "coding.grep" "coding.list_dir"}))))
+            #{"coding.read_file" "coding.write_file" "coding.grep"
+              "coding.list_dir" "coding.execute"}))))
 
 (t/deftest coding-pack-tool-risks
   (t/testing "write_file is WRITE risk, others are READ_ONLY"
     (t-is (:risk (coding/tool-by-name "write_file")) :sake.tool/WRITE)
     (t-is (:risk (coding/tool-by-name "read_file")) :sake.tool/READ_ONLY)
     (t-is (:risk (coding/tool-by-name "grep")) :sake.tool/READ_ONLY)
-    (t-is (:risk (coding/tool-by-name "list_dir")) :sake.tool/READ_ONLY)))
+    (t-is (:risk (coding/tool-by-name "list_dir")) :sake.tool/READ_ONLY)
+    (t-is (:risk (coding/tool-by-name "execute")) :sake.tool/READ_ONLY)))
 
 ;; ---- Tool declarations ----
 
@@ -69,6 +71,12 @@
     (let [tool (coding/tool-by-name "list_dir")]
       (t-is (:operation tool) :read)
       (t-is-required-schema tool #{:path}))))
+
+(t/deftest coding-execute-declaration
+  (t/testing "execute declares :execute operation with cmd schema"
+    (let [tool (coding/tool-by-name "execute")]
+      (t-is (:operation tool) :execute)
+      (t-is-required-schema tool #{:cmd}))))
 
 ;; ---- Tool execution ----
 
@@ -127,3 +135,16 @@
               (.delete f)))
           (when (.exists tmp-dir)
             (.delete tmp-dir)))))))
+
+(t/deftest coding-execute-runs-command
+  (t/testing "execute runs a command and returns stdout"
+    (let [tool (coding/tool-by-name "execute")
+          result ((:execute-fn tool) {:cmd "echo hello execute"})]
+      (t-is (:status result) :sake.tool/SUCCEEDED)
+      (t-is (str/includes? (:content result) "hello execute") true))))
+
+(t/deftest coding-execute-fails-on-bad-command
+  (t/testing "execute on failing command returns FAILED"
+    (let [tool (coding/tool-by-name "execute")
+          result ((:execute-fn tool) {:cmd "nonexistent-command-sake-xyz"})]
+      (t-is (:status result) :sake.tool/FAILED))))

@@ -3,6 +3,7 @@
    loop interactively. Uses DeepSeek as the LLM provider (§Q5: DeepSeek works
    cleanly at 30s spacing; NVIDIA is rate-limited/content-safety-blocked)."
   (:require [clojure.string :as str]
+            [clojure.data.json :as json]
             [sake.context-manager :as cm]
             [sake.core-loop :as core-loop]
             [sake.dispatcher :as dispatcher]
@@ -105,40 +106,14 @@
          tools-str
          "\n\nRespond with FINAL: <answer> or CALL: <tool-name> <json-args>.")))
 
-(defn- read-json-value [v]
-  (cond
-    (str/starts-with? v "\"") (-> v
-                                  (str/replace #"^\"" "")
-                                  (str/replace #"\"$" "")
-                                  (str/replace #"\\\"" "\""))
-    (re-matches #"-?\d+" v) (Integer/parseInt v)
-    (= v "true") true
-    (= v "false") false
-    (= v "null") nil
-    :else v))
-
-(defn- read-json-args
-  "Minimal JSON object reader for simple string/number values.
-   Handles {\"key\": \"value\", \"key2\": 42} style args. Returns nil on
-   parse failure so the caller can reject the call."
-  [s]
-  (try
-    (let [inner (-> s
-                    (str/replace #"^\s*\{\s*" "")
-                    (str/replace #"\s*\}\s*$" ""))]
-      (when (str/blank? inner)
-        {})
-      (reduce (fn [m pair]
-                (let [[k v] (str/split pair #":" 2)]
-                  (when (and k v)
-                    (assoc m (keyword (-> k
-                                          (str/trim)
-                                          (str/replace #"\"" "")))
-                           (read-json-value (str/trim v))))))
-              {}
-              (str/split inner #",")))
-    (catch Exception _
-      nil)))
+(defn- read-json-args [s]
+  "Parse JSON args string into a map using clojure.data.json.
+   Returns nil on blank input or parse failure."
+  (when (and s (not (str/blank? s)))
+    (try
+      (let [parsed (json/read-str s :key-fn keyword)]
+        (if (map? parsed) parsed nil))
+      (catch Exception _ nil))))
 
 (defn parse-llm-response
   "Parse the LLM's string response into a FINAL_ANSWER or TOOL_CALL map.
@@ -154,7 +129,7 @@
        :answer (str/trim (str/replace s #"^FINAL:\s*" ""))}
 
       (str/starts-with? s "CALL:")
-      (let [[_ tool-name args-str] (re-find #"^CALL:\s*(\S+)\s*(.*)$" s)]
+      (let [[_ tool-name args-str] (re-find #"(?s)^CALL:\s*(\S+)\s*(.*)$" s)]
         {:kind :sake.response/TOOL_CALL
          :call {:id (str "call-" (java.util.UUID/randomUUID))
                 :tool (str/replace tool-name #"^coding\." "")
@@ -171,6 +146,7 @@
   [request]
   (println "\n[LLM] calling deepseek-chat (15s timeout)...")
   (let [response-str (provider/complete-deepseek request)]
+    (println "***3" (type response-str) response-str)
     (parse-llm-response response-str)))
 
 (defn- dispatch-call
