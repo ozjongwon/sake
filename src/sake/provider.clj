@@ -72,7 +72,6 @@
     30))
 
 (defn- http-post-with-retry [api-key url payload]
-  (println "***1" payload)
   (loop [retries max-retries]
     (let [result (http-post api-key url payload)
           {:keys [exit out err headers]} result
@@ -88,7 +87,6 @@
 (defn- extract-response [shell-result]
   (let [{:keys [exit out err]} shell-result
         body (or out "")]
-    (println "***2 " body)
     (if (= exit 0)
       (let [parsed   (json/read-str body :key-fn keyword)
             choices  (:choices parsed)

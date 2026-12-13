@@ -146,7 +146,6 @@
   [request]
   (println "\n[LLM] calling deepseek-chat (15s timeout)...")
   (let [response-str (provider/complete-deepseek request)]
-    (println "***3" (type response-str) response-str)
     (parse-llm-response response-str)))
 
 (defn- dispatch-call
