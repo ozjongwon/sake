@@ -18,7 +18,8 @@
   {:max-iterations 10
    :max-consecutive-violations 3
    :max-consecutive-errors 3
-   :window-chars 12000})
+   :window-chars 12000
+   :max-llm-calls 5})
 
 ;; ---- Initial run state ----
 
@@ -56,8 +57,25 @@
                                                         {:items ctx})))
                                           :sensitivity-level :sake.sensitivity/INTERNAL)))
      :execute (fn [call]
-                (let [tool (get tools-by-name (:tool call))]
-                  ((:execute-fn tool) (:args call))))
+                (let [tool (get tools-by-name (:tool call))
+                      args   (:args call)
+                      req    (:required (:schema tool))]
+                  (cond
+                    (not (map? args))
+                    {:status :sake.tool/FAILED
+                     :content (str "invalid args: expected a map, got "
+                                   (pr-str args))
+                     :sensitivity :sake.sensitivity/INTERNAL
+                     :trust :sake.trust/UNTRUSTED}
+
+                    (seq (remove #(contains? args %) req))
+                    {:status :sake.tool/FAILED
+                     :content (str "missing required args: "
+                                   (pr-str (remove #(contains? args %) req)))
+                     :sensitivity :sake.sensitivity/INTERNAL
+                     :trust :sake.trust/UNTRUSTED}
+
+                    :else ((:execute-fn tool) args))))
      :interceptors []
      :view {}
      :audit-fields {:run-id "run-1"
@@ -101,21 +119,26 @@
 
 (defn- read-json-args
   "Minimal JSON object reader for simple string/number values.
-   Handles {\"key\": \"value\", \"key2\": 42} style args."
+   Handles {\"key\": \"value\", \"key2\": 42} style args. Returns nil on
+   parse failure so the caller can reject the call."
   [s]
-  (let [inner (-> s
-                  (str/replace #"^\s*\{\s*" "")
-                  (str/replace #"\s*\}\s*$" ""))]
-    (when (str/blank? inner)
-      {})
-    (reduce (fn [m pair]
-              (let [[k v] (str/split pair #":" 2)]
-                (assoc m (keyword (-> k
-                                      (str/trim)
-                                      (str/replace #"\"" "")))
-                       (read-json-value (str/trim v)))))
-            {}
-            (str/split inner #","))))
+  (try
+    (let [inner (-> s
+                    (str/replace #"^\s*\{\s*" "")
+                    (str/replace #"\s*\}\s*$" ""))]
+      (when (str/blank? inner)
+        {})
+      (reduce (fn [m pair]
+                (let [[k v] (str/split pair #":" 2)]
+                  (when (and k v)
+                    (assoc m (keyword (-> k
+                                          (str/trim)
+                                          (str/replace #"\"" "")))
+                           (read-json-value (str/trim v))))))
+              {}
+              (str/split inner #",")))
+    (catch Exception _
+      nil)))
 
 (defn parse-llm-response
   "Parse the LLM's string response into a FINAL_ANSWER or TOOL_CALL map.
@@ -136,8 +159,7 @@
          :call {:id (str "call-" (java.util.UUID/randomUUID))
                 :tool (str/replace tool-name #"^coding\." "")
                 :args (when (and args-str (not (str/blank? args-str)))
-                        (try (read-json-args args-str)
-                             (catch Exception _ {})))
+                        (read-json-args args-str))
                 :risk :sake.tool/WRITE}})
 
       :else
@@ -147,6 +169,7 @@
 (defn- llm-call
   "Send the serialized request to DeepSeek and parse the response."
   [request]
+  (println "\n[LLM] calling deepseek-chat (15s timeout)...")
   (let [response-str (provider/complete-deepseek request)]
     (parse-llm-response response-str)))
 
@@ -227,15 +250,15 @@
                   [result (:rs ask-result) ctx])) ; denied — return, caller decides
               :sake.loop/DENIED
               (do
-                (println "Call denied by policy.")
+                (println "agent> Call denied by policy.")
                 (recur ctx rs (inc calls)))
               :sake.loop/REJECTED
               (do
-                (println "Call rejected: invalid.")
+                (println "agent> Call rejected: invalid.")
                 (recur ctx rs (inc calls)))
               :sake.loop/BLOCKED
               (do
-                (println "Call blocked.")
+                (println "agent> Call blocked.")
                 (recur ctx rs (inc calls)))
               (recur ctx rs (inc calls)))))))))
 
@@ -267,7 +290,7 @@
                                              "default")]
       (println "\n=== RUN COMPLETE ===")
       (println "Status: completed")
-      (println "Result: " result)
+      (println "agent> " result)
       (System/exit 0))
     (interactive-main)))
 
@@ -282,12 +305,12 @@
   (println "---")
   (loop [ctx []
          run-id (str "interactive-" (java.util.UUID/randomUUID))]
-    (print "\n> ")
+    (print "\nyou> ")
     (flush)
     (let [user-input (read-line)]
       (if (or (nil? user-input)
               (#{"" "quit" "exit"} (str/lower-case (str/trim user-input))))
-        (do (println "Goodbye.") (System/exit 0))
+        (do (println "agent> Goodbye.") (System/exit 0))
         (let [item (cm/make-context-item
                     {:id (str "user-" (java.util.UUID/randomUUID))
                      :role :user
@@ -301,11 +324,11 @@
                                               run-id
                                               "user"
                                               "default")]
-          (println "\nAgent: " result)
+          (println "\nagent> " result)
           (cond
             (= result :sake.loop/ASKED)
-            (println "(run paused — type your next message to continue)")
+            (println "agent> (run paused — type your next message to continue)")
             (= result :max-calls-reached)
-            (println "(max LLM calls reached — type your next message to continue)")
+            (println "agent> (max LLM calls reached — type your next message to continue)")
             :else nil)
           (recur new-ctx run-id))))))
