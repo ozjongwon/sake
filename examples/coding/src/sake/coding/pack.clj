@@ -1,41 +1,13 @@
 (ns sake.coding.pack
   "Coding agent Domain Pack (§12 of docs/ARCHITECTURE.md).
    Declares tools, skills/persona, and policy for a coding assistant agent.
-   Tools are namespaced `coding.*` (§DP-4). All file access is sandboxed."
+   Tools are namespaced `coding.*` (§DP-4). All file access is sandboxed.
+   Uses the shared `deftool` utility from sake.tools (§TL-1)."
   (:require [sake.pack-registry :as pack-registry]
+            [sake.tools :refer [deftool]]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str]))
-
-;; ---- deftool macro: combine implementation + declaration ----
-
-(defmacro deftool
-  "Define a tool implementation and its declaration in one form.
-   Derives :name from the tool symbol (hyphens → underscores) and
-   auto-wires :execute-fn to the generated implementation fn.
-
-   Usage:
-     (deftool read-file [args]
-       :risk :sake.tool/READ_ONLY
-       :operation :read
-       :schema {...}
-       (let [...] ...))"
-  [tool-sym args & rest]
-  (let [kw-args (loop [r rest
-                       acc []]
-                  (if (and (seq r) (keyword? (first r)))
-                    (recur (drop 2 r) (conj acc (first r) (second r)))
-                    acc))
-        body-form (nth rest (count kw-args))
-        decl-name (symbol (str tool-sym "-tool"))
-        tool-name (str/replace (clojure.core/name tool-sym) #"-" "_")]
-    `(do
-       (defn- ~'tool-sym ~args ~body-form)
-       (def ~decl-name
-         (pack-registry/make-tool-declaration
-          :name ~tool-name
-          ~@kw-args
-          :execute-fn ~'tool-sym)))))
 
 ;; ---- Tool implementations + declarations ----
 

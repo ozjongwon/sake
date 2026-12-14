@@ -1,8 +1,11 @@
 (ns sake.tools
   "Tool schema, validation, canonicalization, and output pipeline (§TL-1–TL-8,
-   §TB-1–TB-3, §OF-1–OF-5 of docs/ARCHITECTURE.md)."
+   §TB-1–TB-3, §OF-1–OF-5 of docs/ARCHITECTURE.md).
+   Also provides the `deftool` macro for declaring pack tools."
   (:require [clojure.string :as str]
+            [clojure.core :as core]
             [sake.config :as cfg]
+            [sake.pack-registry :as pack-registry]
             [sake.sensitivity :as sensitivity]))
 
 (defn ValidationError [message]
@@ -237,3 +240,33 @@
                               :sake.sensitivity/INTERNAL))
         capped      (cap-and-offload labeled)]
     capped))
+
+;; ---- deftool macro: combine implementation + declaration ----
+
+(defmacro deftool
+  "Define a tool implementation and its declaration in one form.
+   Derives :name from the tool symbol (hyphens → underscores) and
+   auto-wires :execute-fn to the generated implementation fn.
+
+   Usage:
+     (deftool read-file [args]
+       :risk :sake.tool/READ_ONLY
+       :operation :read
+       :schema {...}
+       (let [...] ...))"
+  [tool-sym args & rest]
+  (let [kw-args (loop [r rest
+                       acc []]
+                  (if (and (seq r) (keyword? (first r)))
+                    (recur (drop 2 r) (conj acc (first r) (second r)))
+                    acc))
+        body-form (nth rest (count kw-args))
+        decl-name (symbol (str tool-sym "-tool"))
+        tool-name (str/replace (core/name tool-sym) #"-" "_")]
+    `(do
+       (defn- ~'tool-sym ~args ~body-form)
+       (def ~decl-name
+         (pack-registry/make-tool-declaration
+          :name ~tool-name
+          ~@kw-args
+          :execute-fn ~'tool-sym)))))
