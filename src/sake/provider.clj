@@ -94,7 +94,10 @@
         (if message
           (:content message)
           (throw (ex-info (str "No content in response: " body) {}))))
-      (throw (ex-info (str "API error: " (or err body)) {})))))
+      (let [details (cond-> [(str "curl exit " exit)]
+                      (not (str/blank? err)) (conj (str "stderr: " err))
+                      (not (str/blank? body)) (conj (str "body: " body)))]
+        (throw (ex-info (str "API error: " (str/join "; " details)) {}))))))
 
 (defn complete [prompt]
   "Send `prompt` to the NVIDIA model and return the response text string."
