@@ -1,5 +1,7 @@
 (ns sake.example.coding-host-test
-  (:require [clojure.test :as t]
+  (:require [clojure.string :as str]
+            [clojure.test :as t]
+            [sake.coding.pack :as coding]
             [sake.example.coding-host :as host]))
 
 ;; ---- Helpers ----
@@ -40,7 +42,44 @@
     (let [result (host/parse-llm-response "CALL: coding.list_dir")]
       (t-is (:kind result) :sake.response/TOOL_CALL)
       (t-is (:tool (:call result)) "list_dir")
-      (t-is (:args (:call result)) nil))))
+      (t-is (:args (:call result)) nil)
+      (t-is (:args-error (:call result)) nil))))
+
+(t/deftest parse-tool-call-truncated-json-args
+  (t/testing "truncated CALL JSON args carry a precise retryable :args-error (#2)"
+    (let [result (host/parse-llm-response
+                  "CALL: coding.write_file {\"path\": \"a.py\", \"cont")]
+      (t-is (:kind result) :sake.response/TOOL_CALL)
+      (t-is (:tool (:call result)) "write_file")
+      (t-is (:args (:call result)) nil)
+      (t/is (some? (:args-error (:call result))))
+      (t/is (str/includes? (:args-error (:call result)) "possibly truncated")))))
+
+(t/deftest execute-stage-rejects-unparseable-args-with-actionable-feedback
+  (t/testing "an :args-error call fails with a model-readable, retryable message (#2)"
+    (let [tools-by-name (into {} (map (fn [tool] [(:name tool) tool])
+                                      (coding/tools)))
+          pipeline (#'host/make-pipeline tools-by-name)
+          result ((:execute pipeline)
+                  {:tool "write_file" :args nil
+                   :args-error "could not parse CALL JSON args (possibly truncated): {\"path\": \"a.py\", \"cont"})]
+      (t-is (:status result) :sake.tool/FAILED)
+      (t/is (str/includes? (:content result) "invalid args:"))
+      (t/is (str/includes? (:content result) "possibly truncated")))))
+
+(t/deftest parse-tool-call-after-prose
+  (t/testing "leading prose before an unfenced CALL is tolerated (#2)"
+    (let [result (host/parse-llm-response
+                  "I'll start by exploring the working directory.\n\nCALL: coding.list_dir {\"path\": \".\"}")]
+      (t-is (:kind result) :sake.response/TOOL_CALL)
+      (t-is (:tool (:call result)) "list_dir")
+      (t-is (:args (:call result)) {:path "."}))))
+
+(t/deftest parse-final-after-prose
+  (t/testing "leading prose before FINAL is tolerated (#2)"
+    (let [result (host/parse-llm-response "Working on it.\nFINAL: All done.")]
+      (t-is (:kind result) :sake.response/FINAL_ANSWER)
+      (t-is (:answer result) "All done."))))
 
 (t/deftest parse-unknown-response-is-final
   (t/testing "non-FINAL/CALL response is treated as FINAL_ANSWER"

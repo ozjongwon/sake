@@ -62,6 +62,15 @@
                       args   (:args call)
                       req    (:required (:schema tool))]
                   (cond
+                    ;; The parser recorded unparseable (e.g. truncated) CALL
+                    ;; JSON args: fail with the precise reason so the model
+                    ;; can resend the complete call (#2).
+                    (:args-error call)
+                    {:status :sake.tool/FAILED
+                     :content (str "invalid args: " (:args-error call))
+                     :sensitivity :sake.sensitivity/INTERNAL
+                     :trust :sake.trust/UNTRUSTED}
+
                     (not (map? args))
                     {:status :sake.tool/FAILED
                      :content (str "invalid args: expected a map, got "
@@ -106,36 +115,75 @@
          tools-str
          "\n\nRespond with FINAL: <answer> or CALL: <tool-name> <json-args>.")))
 
-(defn- read-json-args [s]
+(defn- read-json-args
   "Parse JSON args string into a map using clojure.data.json.
-   Returns nil on blank input or parse failure."
+   Returns nil on blank input, parse failure, or non-object JSON."
+  [s]
   (when (and s (not (str/blank? s)))
     (try
       (let [parsed (json/read-str s :key-fn keyword)]
         (if (map? parsed) parsed nil))
       (catch Exception _ nil))))
 
+(def ^:private embedded-marker-pattern
+  "A FINAL:/CALL: marker at the start of a line, allowing surrounding prose
+   on other lines (DeepSeek emits prose before CALL lines; #2)."
+  #"(?m)^[ \t]*(FINAL|CALL):")
+
+(defn- find-embedded-marker
+  "Return the tail of s starting at the first line-anchored FINAL:/CALL:
+   marker, or nil when no marker line exists."
+  [s]
+  (let [m (re-matcher embedded-marker-pattern s)]
+    (when (.find m)
+      (subs s (.start m)))))
+
+(defn- tool-call-response
+  "Build a TOOL_CALL response from a CALL: string.
+   Args text that is present but unparseable (e.g. truncated by the
+   completion budget) records :args-error so the execute stage can give the
+   model precise, retryable feedback instead of a generic nil-args failure
+   (#2)."
+  [call-str]
+  (let [[_ tool-name args-str] (re-find #"(?s)^CALL:\s*(\S+)\s*(.*)$" call-str)
+        raw (when args-str (str/trim args-str))
+        args (when (seq raw) (read-json-args raw))
+        args-error (when (and (seq raw) (nil? args))
+                     (str "could not parse CALL JSON args (possibly truncated): "
+                          (pr-str (subs raw 0 (min 120 (count raw))))
+                          " — resend the complete CALL with a JSON object for args"))]
+    {:kind :sake.response/TOOL_CALL
+     :call (cond-> {:id (str "call-" (java.util.UUID/randomUUID))
+                    :tool (str/replace tool-name #"^coding\." "")
+                    :args args
+                    :risk :sake.tool/WRITE}
+              args-error (assoc :args-error args-error))}))
+
 (defn parse-llm-response
   "Parse the LLM's string response into a FINAL_ANSWER or TOOL_CALL map.
    
    Expected formats:
      FINAL: <answer text>
-     CALL: coding.<tool-name> <json-args>"
+     CALL: coding.<tool-name> <json-args>
+   
+   Tolerated model drift (#2): leading/trailing prose around a line-anchored
+   FINAL:/CALL: marker."
   [response-str]
-  (let [s (str/trim response-str)]
+  (let [s (str/trim response-str)
+        embedded-tail (find-embedded-marker s)]
     (cond
       (str/starts-with? s "FINAL:")
       {:kind :sake.response/FINAL_ANSWER
        :answer (str/trim (str/replace s #"^FINAL:\s*" ""))}
 
       (str/starts-with? s "CALL:")
-      (let [[_ tool-name args-str] (re-find #"(?s)^CALL:\s*(\S+)\s*(.*)$" s)]
-        {:kind :sake.response/TOOL_CALL
-         :call {:id (str "call-" (java.util.UUID/randomUUID))
-                :tool (str/replace tool-name #"^coding\." "")
-                :args (when (and args-str (not (str/blank? args-str)))
-                        (read-json-args args-str))
-                :risk :sake.tool/WRITE}})
+      (tool-call-response s)
+
+      embedded-tail
+      (if (str/starts-with? embedded-tail "FINAL:")
+        {:kind :sake.response/FINAL_ANSWER
+         :answer (str/trim (str/replace embedded-tail #"^FINAL:\s*" ""))}
+        (tool-call-response embedded-tail))
 
       :else
       {:kind :sake.response/FINAL_ANSWER
@@ -146,6 +194,7 @@
   [request]
   (println "\n[LLM] calling deepseek-chat (15s timeout)...")
   (let [response-str (provider/complete-deepseek request)]
+    (println "[LLM] raw response:" (pr-str response-str))
     (parse-llm-response response-str)))
 
 (defn- dispatch-call
@@ -157,6 +206,7 @@
 (defn- append-result
   "Append a tool result as a new UNTRUSTED context item."
   [ctx result]
+  (println "[append-result] ToolResult:" (pr-str result))
   (conj ctx (cm/make-context-item
              {:id (str "result-" (java.util.UUID/randomUUID))
               :role :tool
