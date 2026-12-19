@@ -16,7 +16,36 @@
 (def ^:private deepseek-api-url "https://api.deepseek.com/v1/chat/completions")
 (def ^:private max-retries 1)
 (def ^:private curl-connect-timeout-ms 5000)
-(def ^:private curl-max-time-ms 15000)
+(def ^:private default-curl-max-time-ms 60000)
+(def ^:private default-max-completion-tokens 2048)
+
+(defn env-http-timeout-ms
+  "Read the optional SAKE_HTTP_TIMEOUT_MS environment override (#8)."
+  []
+  (System/getenv "SAKE_HTTP_TIMEOUT_MS"))
+
+(defn http-timeout-ms
+  "Return the total HTTP timeout. Reasoning completions can exceed the old
+   15-second limit; an explicitly configured blank/invalid value fails fast."
+  []
+  (let [raw (env-http-timeout-ms)]
+    (if (nil? raw)
+      default-curl-max-time-ms
+      (Integer/parseInt (str/trim raw)))))
+
+(defn env-max-tokens
+  "Read the optional SAKE_MAX_TOKENS environment override (#8)."
+  []
+  (System/getenv "SAKE_MAX_TOKENS"))
+
+(defn completion-max-tokens
+  "Return the completion budget. The default leaves room for reasoning plus
+   final content; an explicitly configured blank/invalid value fails fast."
+  []
+  (let [raw (env-max-tokens)]
+    (if (nil? raw)
+      default-max-completion-tokens
+      (Integer/parseInt (str/trim raw)))))
 
 (defn- nvidia-api-key []
   (or (System/getenv "NVIDIA_API_KEY")
@@ -26,11 +55,26 @@
   (or (System/getenv "DEEPSEEK_API_KEY")
       (throw (ex-info "DEEPSEEK_API_KEY not set" {}))))
 
+(def ^:private enable-thinking
+  "NVIDIA reasoning models can spend the entire completion budget on
+   reasoning_content. MOCA consumes only final content, so disable thinking
+   for the NVIDIA chat template (#8)."
+  false)
+
+(defn- request-payload
+  "Build a chat-completions payload. Disabling thinking applies only to the
+   NVIDIA model whose template supports it (#8)."
+  [model messages]
+  (cond-> {:model model
+           :messages messages
+           :temperature 0.0
+           :max_tokens (completion-max-tokens)}
+    (= model nvidia-model-name)
+    (assoc :chat_template_kwargs {:enable_thinking enable-thinking})))
+
 (defn- build-payload [model prompt]
-  (json/write-str {:model model
-                   :messages [{:role "user" :content prompt}]
-                   :temperature 0.0
-                   :max_tokens 512}))
+  (json/write-str (request-payload model
+                                   [{:role "user" :content prompt}])))
 
 (defn- http-post [api-key url payload]
   (let [payload-file (io/file (System/getProperty "java.io.tmpdir")
@@ -40,7 +84,7 @@
     (try
       (spit payload-file payload)
       (let [cmd (str "curl -s --connect-timeout " (/ curl-connect-timeout-ms 1000)
-                     " --max-time " (/ curl-max-time-ms 1000)
+                     " --max-time " (/ (http-timeout-ms) 1000)
                      " -D " header-file
                      " -X POST " url
                      " -H \"Content-Type: application/json\""
@@ -84,7 +128,7 @@
           (recur (dec retries)))
         result))))
 
-(def ^:private max-diagnostic-body-length 2000)
+(def ^:private max-diagnostic-body-length 500)
 (def ^:private secret-pattern
   #"(?i)(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)")
 
@@ -164,11 +208,11 @@
 
 (defn complete-with-system [system-prompt user-prompt]
   "Send a system+user prompt pair to the model and return response text."
-  (let [payload (json/write-str {:model nvidia-model-name
-                                 :messages [{:role "system" :content system-prompt}
-                                            {:role "user" :content user-prompt}]
-                                 :temperature 0.0
-                                 :max_tokens 512})
+  (let [payload (json/write-str
+                 (request-payload
+                  nvidia-model-name
+                  [{:role "system" :content system-prompt}
+                   {:role "user" :content user-prompt}]))
         response (http-post-with-retry (nvidia-api-key)
                                        nvidia-api-url
                                        payload)]
@@ -192,11 +236,11 @@
 
 (defn complete-deepseek-with-system [system-prompt user-prompt]
   "Send a system+user prompt pair to DeepSeek and return response text."
-  (let [payload (json/write-str {:model deepseek-model-name
-                                 :messages [{:role "system" :content system-prompt}
-                                           {:role "user" :content user-prompt}]
-                                 :temperature 0.0
-                                 :max_tokens 512})
+  (let [payload (json/write-str
+                 (request-payload
+                  deepseek-model-name
+                  [{:role "system" :content system-prompt}
+                   {:role "user" :content user-prompt}]))
         response (http-post-with-retry (deepseek-api-key)
                                        deepseek-api-url
                                        payload)]
