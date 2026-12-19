@@ -84,16 +84,71 @@
           (recur (dec retries)))
         result))))
 
+(def ^:private max-diagnostic-body-length 2000)
+(def ^:private secret-pattern
+  #"(?i)(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)")
+
+(defn- redact-secrets [s]
+  (str/replace s secret-pattern "[redacted]"))
+
+(defn- diagnostic-body [body]
+  (let [redacted (redact-secrets (or body ""))]
+    (if (> (count redacted) max-diagnostic-body-length)
+      (str (subs redacted 0 max-diagnostic-body-length) "…")
+      redacted)))
+
+(defn- usage-details
+  "Summarize provider usage without dumping nested provider objects."
+  [usage]
+  (when (map? usage)
+    (remove nil?
+            [(when (contains? usage :prompt_tokens)
+               (str "prompt_tokens: " (:prompt_tokens usage)))
+             (when (contains? usage :completion_tokens)
+               (str "completion_tokens: " (:completion_tokens usage)))
+             (when (contains? usage :total_tokens)
+               (str "total_tokens: " (:total_tokens usage)))
+             (when-let [reasoning (get-in usage [:completion_tokens_details :reasoning_tokens])]
+               (str "reasoning_tokens: " reasoning))])))
+
+(defn- missing-content-error
+  "Build a fail-closed error for a successful HTTP response without usable
+   content. finish_reason=length means the completion budget was exhausted,
+   not that the transport timed out (#7)."
+  [parsed body]
+  (let [choice  (first (:choices parsed))
+        message (:message choice)
+        finish  (:finish_reason choice)
+        usage   (:usage parsed)
+        length? (= "length" finish)
+        base    (if length?
+                  "LLM completion budget exhausted before content"
+                  "LLM provider returned no content")
+        details (cond-> [base]
+                  finish (conj (str "finish_reason: " finish))
+                  (map? usage) (into (usage-details usage))
+                  (map? message) (conj (str "message keys: "
+                                            (pr-str (vec (keys message)))))
+                  true (conj (str "body: " (diagnostic-body body))))]
+    (ex-info (str/join "; " details)
+             {:type (if length?
+                      :sake.provider/LENGTH_EXHAUSTED
+                      :sake.provider/NO_CONTENT)
+              :finish-reason finish
+              :usage usage
+              :body (diagnostic-body body)})))
+
 (defn- extract-response [shell-result]
   (let [{:keys [exit out err]} shell-result
         body (or out "")]
     (if (= exit 0)
       (let [parsed   (json/read-str body :key-fn keyword)
             choices  (:choices parsed)
-            message  (when choices (:message (first choices)))]
-        (if message
-          (:content message)
-          (throw (ex-info (str "No content in response: " body) {}))))
+            message  (when (seq choices) (:message (first choices)))
+            content  (:content message)]
+        (if (and (string? content) (not (str/blank? content)))
+          content
+          (throw (missing-content-error parsed body))))
       (let [details (cond-> [(str "curl exit " exit)]
                       (not (str/blank? err)) (conj (str "stderr: " err))
                       (not (str/blank? body)) (conj (str "body: " body)))]
